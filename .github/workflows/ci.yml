@@ -19,7 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install repository Rust toolchain
+        run: rustup show
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -31,14 +32,20 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install libusb
 
+      - name: Format
+        run: cargo fmt --all -- --check
+
       - name: Check
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test
+        run: cargo test --locked --all-targets
 
       - name: Build release binaries
-        run: cargo build --release --bins
+        run: cargo build --locked --release --bins
 
       - name: Package Windows artifacts
         if: runner.os == 'Windows'

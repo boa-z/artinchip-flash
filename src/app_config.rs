@@ -13,6 +13,7 @@ pub struct AppConfig {
     pub block_error_log: bool,
     pub burn_timeout_secs: u64,
     pub language: String,
+    pub gui_theme: String,
     pub image_path: Option<PathBuf>,
     pub selected_parts: Vec<String>,
     pub app_dir: PathBuf,
@@ -57,6 +58,7 @@ impl Default for AppConfig {
             block_error_log: false,
             burn_timeout_secs: 60,
             language: "zh_cn".to_string(),
+            gui_theme: "system".to_string(),
             image_path: None,
             selected_parts: vec!["spl".to_string(), "env".to_string(), "os".to_string()],
             app_dir,
@@ -175,6 +177,7 @@ impl AppConfig {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create '{}': {}", parent.display(), e))?;
         }
+        let text = format!("{text}gui_theme={}\n", self.gui_theme);
         fs::write(path, text).map_err(|e| format!("Failed to write '{}': {}", path.display(), e))
     }
 
@@ -198,6 +201,11 @@ impl AppConfig {
                     .max(1)
             }
             ("system", "language") => self.language = value.to_string(),
+            ("common", "gui_theme") => {
+                if matches!(value, "system" | "light" | "dark") {
+                    self.gui_theme = value.to_string();
+                }
+            }
             ("common", "image_path") => {
                 if !value.is_empty() {
                     self.image_path = Some(PathBuf::from(value));

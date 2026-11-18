@@ -32,6 +32,8 @@ mod burn;
 mod diagnostics;
 #[path = "gui/native.rs"]
 mod native;
+#[path = "gui/theme.rs"]
+mod theme;
 use burn::{bilingual, usb_selector};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,6 +142,7 @@ impl GuiApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_font(&cc.egui_ctx);
         let mut config = AppConfig::load_default();
+        theme::install(&cc.egui_ctx, &config.gui_theme);
         config.erase_all = false;
         config.force_upgrade = false;
         let verbose_rx = verbosity::gui_output();
@@ -1113,28 +1116,12 @@ impl GuiApp {
     }
 
     fn ui_burn_control(&mut self, ui: &mut egui::Ui) {
-        ui.add(egui::ProgressBar::new(self.burn_progress).text(self.t(Msg::Overall)));
-        ui.add(egui::ProgressBar::new(self.component_progress).text(self.active_component.clone()));
-        ui.label(self.burn_status_line());
         let read_device_log = self.t(Msg::ReadDeviceLog);
         let erase_all = self.t(Msg::EraseAll);
         let force_upgrade = self.t(Msg::ForceUpgrade);
         let media_label = self.t(Msg::Media);
-        let burn = bilingual(self.lang(), "Preview burn plan", "预览烧录计划");
-        let stop = self.t(Msg::Stop);
-        let mut stop_requested = false;
         ui.add_enabled_ui(!self.busy, |ui| self.ui_burn_options(ui));
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!self.busy, |ui| {
-                if ui.button(burn).clicked() {
-                    self.prepare_burn();
-                }
-            });
-            ui.add_enabled_ui(self.busy && self.cancel_flag.is_some(), |ui| {
-                if ui.button(stop).clicked() {
-                    stop_requested = true;
-                }
-            });
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.config.read_device_log, read_device_log);
         });
         ui.horizontal(|ui| {
@@ -1163,8 +1150,41 @@ impl GuiApp {
                     .weak(),
             );
         }
-        if stop_requested {
-            self.stop_burn();
+    }
+
+    fn ui_burn_actions(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        ui.horizontal_wrapped(|ui| {
+            if theme::primary(
+                ui,
+                !self.busy
+                    && self.burn_preview.is_none()
+                    && !self.device_scan_in_progress
+                    && self.image_summary.is_some(),
+                bilingual(lang, "Start burn · Review plan", "开始烧录 · 核对计划"),
+            )
+            .clicked()
+            {
+                self.prepare_burn();
+            }
+            if ui
+                .add_enabled(
+                    self.cancel_flag
+                        .as_ref()
+                        .is_some_and(|flag| !flag.load(Ordering::Relaxed)),
+                    egui::Button::new(self.t(Msg::Stop)).min_size(egui::vec2(92.0, 38.0)),
+                )
+                .clicked()
+            {
+                self.stop_burn();
+            }
+            ui.label(self.burn_status_line());
+        });
+        ui.add(egui::ProgressBar::new(self.burn_progress).text(self.t(Msg::Overall)));
+        if !self.active_component.is_empty() {
+            ui.add(
+                egui::ProgressBar::new(self.component_progress).text(self.active_component.clone()),
+            );
         }
     }
 
@@ -1775,6 +1795,31 @@ impl GuiApp {
         verbosity::set_verbose(self.config.verbose);
         ui.separator();
         self.ui_burn_stats(ui);
+        ui.horizontal_wrapped(|ui| {
+            let lang = self.lang();
+            ui.label(bilingual(lang, "Appearance", "外观"));
+            let label = |preference: &str| match preference {
+                "dark" => bilingual(lang, "Dark", "深色"),
+                "light" => bilingual(lang, "Light", "浅色"),
+                _ => bilingual(lang, "System", "跟随系统"),
+            };
+            egui::ComboBox::from_id_salt("gui_theme")
+                .selected_text(label(&self.config.gui_theme))
+                .show_ui(ui, |ui| {
+                    for preference in theme::THEMES {
+                        if ui
+                            .selectable_value(
+                                &mut self.config.gui_theme,
+                                preference.to_string(),
+                                label(preference),
+                            )
+                            .changed()
+                        {
+                            theme::apply_preference(ui.ctx(), preference);
+                        }
+                    }
+                });
+        });
         ui.separator();
         self.ui_update_settings(ui);
         self.ui_structured(ui);
@@ -1783,6 +1828,7 @@ impl GuiApp {
                 match AppConfig::load_from(&self.settings_path) {
                     Ok(config) => {
                         self.config = config;
+                        theme::apply_preference(ui.ctx(), &self.config.gui_theme);
                         self.config.erase_all = false;
                         self.config.force_upgrade = false;
                         self.transport = TransportKind::from_config(&self.config.transport);
@@ -2032,7 +2078,7 @@ impl GuiApp {
 }
 
 impl eframe::App for GuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(app_window_title(self.lang())));
         self.poll_worker(ctx);
         if self.monitor.as_ref().is_some_and(UartMonitor::is_finished) {
@@ -2045,26 +2091,34 @@ impl eframe::App for GuiApp {
             self.last_scan = Instant::now();
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-        self.ui_burn_preview(ctx);
-        self.ui_native_preview(ctx);
-        self.ui_official_confirmation(ctx);
         // Keep the rate/elapsed label ticking while a burn is in flight,
         // even between chunk progress events.
         if self.busy {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        egui::TopBottomPanel::top("top").show(ctx, |ui| self.ui_top_bar(ui));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_burn_preview(ui.ctx());
+        self.ui_native_preview(ui.ctx());
+        self.ui_official_confirmation(ui.ctx());
+        egui::Panel::top("top").show(ui, |ui| self.ui_top_bar(ui));
         // VSCode-terminal style: the user can drag the separator to resize
         // the log area; the inner scroll view fills whatever height results.
-        egui::TopBottomPanel::bottom("log_panel")
+        let max_log_height = (ui.available_height() * 0.42).max(90.0);
+        egui::Panel::bottom("log_panel")
             .resizable(true)
-            .default_height(220.0)
-            .min_height(80.0)
-            .show(ctx, |ui| self.ui_log(ui));
-        egui::CentralPanel::default().show(ctx, |ui| {
+            .default_size(160.0)
+            .size_range(80.0..=max_log_height)
+            .show(ui, |ui| self.ui_log(ui));
+        if self.tab == Tab::Burn || self.worker_is_burn {
+            egui::Panel::bottom("burn_actions").show(ui, |ui| self.ui_burn_actions(ui));
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
             // The merged burn page is taller than the window: scroll the tab
             // content while the log stays pinned at the bottom.
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
+                .id_salt(format!("{:?}_page", self.tab))
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.tab {
                     Tab::Burn => self.ui_burn(ui),
@@ -2078,10 +2132,12 @@ impl eframe::App for GuiApp {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title(app_window_title(Language::from_code("zh_cn")))
             .with_icon(app_icon())
-            .with_inner_size([1120.0, 760.0]),
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -2295,7 +2351,7 @@ fn macos_recovery_hint(lang: Language) -> &'static str {
 }
 
 fn install_cjk_font(ctx: &egui::Context) {
-    let Some((font_path, font_data)) = load_cjk_font() else {
+    let Some((_, font_data)) = load_cjk_font() else {
         eprintln!(
             "Warning: No CJK font found on this system. Chinese characters might not display correctly."
         );
@@ -2303,21 +2359,21 @@ fn install_cjk_font(ctx: &egui::Context) {
     };
 
     let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("cjk_font".to_owned(), egui::FontData::from_owned(font_data));
+    fonts.font_data.insert(
+        "cjk_font".to_owned(),
+        egui::FontData::from_owned(font_data).into(),
+    );
 
-    println!("Loading CJK font from: {}", font_path);
     fonts
         .families
         .get_mut(&egui::FontFamily::Proportional)
         .unwrap()
-        .insert(0, "cjk_font".to_owned());
+        .push("cjk_font".to_owned());
     fonts
         .families
         .get_mut(&egui::FontFamily::Monospace)
         .unwrap()
-        .insert(0, "cjk_font".to_owned());
+        .push("cjk_font".to_owned());
 
     ctx.set_fonts(fonts);
 }
@@ -2335,6 +2391,7 @@ fn load_cjk_font() -> Option<(&'static str, Vec<u8>)> {
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/wenquanyi/wqy-zenhei.ttc",
     ];
 

@@ -6,6 +6,8 @@ tunnelling the same UPG protocol), reverse-engineered from the Luban-Lite SDK.
 
 ## Build
 
+The repository pins Rust 1.98.1 in `rust-toolchain.toml` for local builds and all three GitHub Actions runners. Use `cargo build --locked --release --bins` with the checked-in `Cargo.lock`. The GUI uses eframe/egui 0.37 and rfd 0.18. OpenGL via Glow is the only enabled renderer. Linux uses the desktop file portal and supports both X11 and Wayland. Install a CJK font such as `fonts-noto-cjk` if the OS font set lacks Simplified Chinese.
+
 Prerequisites: [Rust] 1.70+.
 
 Platform notes:
@@ -223,6 +225,8 @@ cargo run --bin artinchip-flash-gui
 ```
 
 See the [22-command GUI parity matrix](docs/gui-cli-parity.md) for entry points, options, and verification status. For a D213 already in U-Boot upgrade mode, query Device info, select `ubiroot:rootfs`, choose **Partition upgrade** and **U-Boot (stage 1): skip RAM updater**, then verify mode `0x01` in the preview.
+
+The burn action and progress stay visible while you scroll. **Start burn · Review plan** opens the confirmation. Settings can follow the system theme or select light or dark, and the bottom log pane can be resized.
 
 Implemented GUI features:
 
