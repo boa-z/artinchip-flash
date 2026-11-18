@@ -95,9 +95,11 @@ struct GuiApp {
     transport: TransportKind,
     devices: Vec<DeviceInfo>,
     selected_device: Option<usize>,
+    usb_port: Option<(u8, String)>,
     serial_ports: Vec<SerialPortInfo>,
     selected_serial_port: Option<usize>,
     image_summary: Option<ImageSummary>,
+    image_input: String,
     selected_parts: Vec<String>,
     image_history: Vec<(PathBuf, String)>,
     log_lines: Vec<String>,
@@ -119,6 +121,7 @@ struct GuiApp {
     burn_form: burn::BurnForm,
     burn_preview: Option<Box<burn::PreparedBurn>>,
     burn_log_file: Option<(PathBuf, Vec<String>)>,
+    burn_json_events: Option<Vec<serde_json::Value>>,
     verbose_rx: Receiver<String>,
     native_form: native::NativeForm,
     storage_form: storage_tools::StorageForm,
@@ -165,9 +168,11 @@ impl GuiApp {
             transport,
             devices: Vec::new(),
             selected_device: None,
+            usb_port: None,
             serial_ports: Vec::new(),
             selected_serial_port: None,
             image_summary: None,
+            image_input: String::new(),
             image_history,
             log_lines: Vec::new(),
             burn_progress: 0.0,
@@ -186,6 +191,7 @@ impl GuiApp {
             burn_form: burn::BurnForm::default(),
             burn_preview: None,
             burn_log_file: None,
+            burn_json_events: None,
             verbose_rx,
             native_form: native::NativeForm::default(),
             storage_form: storage_tools::StorageForm::default(),
@@ -359,14 +365,13 @@ impl GuiApp {
                 if self.devices == devices {
                     return;
                 }
-                let selection = self
+                let was_ready = self
                     .selected_device
-                    .and_then(|index| self.devices.get(index));
-                let pinned = selection.and_then(|device| {
+                    .and_then(|index| self.devices.get(index))
+                    .is_some_and(|device| device.ready);
+                let pinned = self.usb_port.as_ref().and_then(|(bus, port)| {
                     devices.iter().position(|candidate| {
-                        !device.port_path.is_empty()
-                            && candidate.bus_number == device.bus_number
-                            && candidate.port_path == device.port_path
+                        candidate.bus_number == *bus && candidate.port_path == *port
                     })
                 });
                 self.selected_device = pinned;
@@ -396,6 +401,18 @@ impl GuiApp {
                     for device in &not_ready_devices {
                         self.log_not_ready_device(device, NotReadyContext::Scan);
                     }
+                    if !was_ready
+                        && self.config.auto_burn
+                        && self.transport == TransportKind::Usb
+                        && self
+                            .selected_device
+                            .is_some_and(|index| self.devices[index].ready)
+                        && self.image_summary.is_some()
+                        && self.burn_preview.is_none()
+                        && !self.busy
+                    {
+                        self.prepare_burn();
+                    }
                 }
             }
             Err(e) => self.log(format!("{}: {}", self.t(Msg::ScanFailed), e)),
@@ -407,6 +424,10 @@ impl GuiApp {
     }
 
     fn load_image_summary(&mut self, path: PathBuf, update_history: bool) {
+        if self.busy {
+            return;
+        }
+        self.image_input = path.display().to_string();
         let error_label = self.t(Msg::ImageParseFailed);
         self.start_task(move || {
             let mut summary = services::load_image_summary(&path)
@@ -525,6 +546,7 @@ impl GuiApp {
             return;
         }
         self.stop_monitor();
+        self.burn_json_events = prepared.capture_json.then(Vec::new);
         self.burn_log_file = prepared.log_file.clone().map(|path| (path, Vec::new()));
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -736,7 +758,15 @@ impl GuiApp {
                     }
                 };
                 match event {
-                    WorkerEvent::Burn(event) => self.apply_burn_event(event),
+                    WorkerEvent::Burn(event) => {
+                        if let Some(events) = &mut self.burn_json_events {
+                            let elapsed = self
+                                .burn_started_at
+                                .map_or(Duration::ZERO, |start| start.elapsed());
+                            events.push(event.to_json(elapsed));
+                        }
+                        self.apply_burn_event(event);
+                    }
                     WorkerEvent::BurnPreview(preview) => self.burn_preview = Some(preview),
                     WorkerEvent::Structured(value) => self.structured = Some(value),
                     WorkerEvent::NativePreview(task) => self.native_form.pending = Some(task),
@@ -768,6 +798,11 @@ impl GuiApp {
                             // repaints; then record the outcome.
                             self.burn_finished_elapsed = self.burn_started_at.map(|s| s.elapsed());
                             self.burn_started_at = None;
+                            if let Some(events) = self.burn_json_events.take() {
+                                self.structured = Some(
+                                    serde_json::json!({ "events": events, "success": !self.burn_failed, "error": self.burn_error }),
+                                );
+                            }
                             self.record_burn_stats();
                             if let Some((path, lines)) = self.burn_log_file.take() {
                                 match services::write_log_file(&path, &lines) {
@@ -998,6 +1033,7 @@ impl GuiApp {
         let lang = self.lang();
         self.ui_transport(ui);
         if self.transport == TransportKind::Usb {
+            let previous = self.selected_device;
             ui.horizontal(|ui| {
                 ui.label(self.t(Msg::Device));
                 egui::ComboBox::from_id_salt("device_select")
@@ -1020,6 +1056,13 @@ impl GuiApp {
                         }
                     });
             });
+            if self.selected_device != previous {
+                self.usb_port = self.selected_device.and_then(|index| {
+                    let device = &self.devices[index];
+                    (!device.port_path.is_empty())
+                        .then(|| (device.bus_number, device.port_path.clone()))
+                });
+            }
         } else {
             self.ui_serial_selector(ui);
         }
@@ -1031,19 +1074,18 @@ impl GuiApp {
     fn ui_image_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(self.t(Msg::Image));
-            let mut text = self
-                .config
-                .image_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(self.t(Msg::SelectImageFile)),
+            let hint = self.t(Msg::SelectImageFile);
+            let response = ui.add_enabled(
+                !self.busy,
+                egui::TextEdit::singleline(&mut self.image_input)
+                    .desired_width((ui.available_width() - 96.0).clamp(140.0, 680.0))
+                    .hint_text(hint),
             );
-            if response.lost_focus() && !text.trim().is_empty() {
-                let path = PathBuf::from(text.trim());
+            if response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                && !self.image_input.trim().is_empty()
+            {
+                let path = PathBuf::from(self.image_input.trim());
                 if Some(&path) != self.config.image_path.as_ref() {
                     self.load_image(path);
                 }
@@ -1141,6 +1183,12 @@ impl GuiApp {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.config.read_device_log, read_device_log);
         });
+        let auto_preview = bilingual(
+            self.lang(),
+            "Open a preview when the selected USB port becomes ready",
+            "已选 USB 端口就绪时自动预览",
+        );
+        ui.checkbox(&mut self.config.auto_burn, auto_preview);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 ui.checkbox(&mut self.config.erase_all, erase_all);
@@ -1870,6 +1918,7 @@ impl GuiApp {
                         self.config.force_upgrade = false;
                         self.transport = TransportKind::from_config(&self.config.transport);
                         self.image_summary = None;
+                        self.image_input.clear();
                         self.selected_serial_port = None;
                         self.stop_monitor();
                         self.selected_parts = self.config.selected_parts.clone();

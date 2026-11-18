@@ -27,7 +27,7 @@ The GUI calls the Rust APIs in-process. Compatibility actions explicitly invoke 
 | `sd-list` | `sdcard::list_disks` | Read-only list | Tools → Physical disks, JSON | Three platform parser fixtures |
 | `update` | `update` | Channel/check/open | Settings → stable/nightly, check, open page, JSON | Channel and output tests |
 
-Verbose transport output appears in the GUI log. Structured diagnostic results support copy and JSON export. Memory addresses accept the CLI's decimal, hexadecimal and `k`/`m` syntax.
+Verbose transport output appears in the GUI log. Structured diagnostic results support copy and JSON export. Copy the plan JSON directly from the burn preview. To export burn events, enable **Capture burn events as JSON** before previewing and use **Latest structured result** in Tools or Settings after the burn. Memory addresses accept the CLI's decimal, hexadecimal and `k`/`m` syntax.
 
 ## D213 Rootfs regression
 
@@ -37,4 +37,4 @@ Verbose transport output appears in the GUI log. Structured diagnostic results s
 4. Open **Preview burn plan** and verify mode `0x01`, `image.info` and the selected Rootfs target. Review the physical port and reset policy before confirming.
 5. The worker revalidates the image snapshot and probes HWINFO before transmission. Retrying starts with a fresh preview and stage probe. Keep the same board connected to the selected port throughout.
 
-The regression tests simulate the zero Chip ID and check that the burn skips the updater and reconnect. Real NAND writes, boot verification, USB re-enumeration on each OS and UART recovery on hardware are pending. Full-chip erase uses optional `upgcmd` and requires an explicit target and confirmation. Force upgrade is experimental. Every GUI burn requires confirmation even when an older configuration contains `auto_burn=1`.
+The regression tests simulate the Linux image header and zero Chip ID and check that the burn skips the updater and reconnect. Real NAND writes, boot verification, USB re-enumeration on each OS and UART recovery on hardware are pending. Full-chip erase uses optional `upgcmd` and requires an explicit target and confirmation. Force upgrade is experimental. The legacy `auto_burn` preference now opens the preview when the selected physical USB port becomes ready. Each burn still requires confirmation.

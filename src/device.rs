@@ -136,6 +136,37 @@ pub enum BurnEvent {
     Finished,
 }
 
+impl BurnEvent {
+    pub fn to_json(&self, elapsed: Duration) -> serde_json::Value {
+        use serde_json::json;
+        let elapsed_secs = elapsed.as_secs_f64();
+        let rate = |sent: usize| sent as f64 / elapsed_secs.max(0.001);
+        match self {
+            Self::Log(line) => json!({ "type": "log", "line": line, "elapsed_secs": elapsed_secs }),
+            Self::Stage(line) => {
+                json!({ "type": "stage", "line": line, "elapsed_secs": elapsed_secs })
+            }
+            Self::ComponentStarted {
+                name,
+                partition,
+                size,
+            } => {
+                json!({ "type": "component_started", "name": name, "partition": partition, "size": size, "elapsed_secs": elapsed_secs })
+            }
+            Self::ComponentProgress { name, sent, total } => {
+                json!({ "type": "component_progress", "name": name, "sent": sent, "total": total, "elapsed_secs": elapsed_secs, "rate_bps": rate(*sent) })
+            }
+            Self::OverallProgress { sent, total } => {
+                json!({ "type": "overall_progress", "sent": sent, "total": total, "elapsed_secs": elapsed_secs, "rate_bps": rate(*sent) })
+            }
+            Self::ComponentFinished { name } => {
+                json!({ "type": "component_finished", "name": name, "elapsed_secs": elapsed_secs })
+            }
+            Self::Finished => json!({ "type": "finished", "elapsed_secs": elapsed_secs }),
+        }
+    }
+}
+
 pub type BurnCallback<'a> = dyn FnMut(BurnEvent) + Send + 'a;
 
 #[derive(Clone, Debug)]
@@ -1196,6 +1227,16 @@ impl BurnPlan {
     pub fn mode_name(&self) -> &'static str {
         mode_name(self.mode)
     }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let components = self.components.iter().map(|component| json!({
+            "kind": component.kind, "name": component.name, "partition": component.partition,
+            "media": component.media, "size": component.size, "crc": format!("{:08x}", component.crc),
+            "selected": component.selected,
+        })).collect::<Vec<_>>();
+        json!({ "mode": self.mode, "mode_name": self.mode_name(), "total_bytes": self.total_bytes, "components": components })
+    }
 }
 
 /// Validate the image and selection, and build the exact component plan.
@@ -1462,6 +1503,7 @@ mod tests {
         block_size: u32,
         boot_stage: u8,
         reconnects: usize,
+        fail_hwinfo_once: bool,
         /// `SET_UPG_CFG` mode bytes observed on the wire (32-byte cfg payload).
         upg_modes: Vec<u8>,
         /// Whether any write payload contained the `reset` shell command.
@@ -1544,6 +1586,9 @@ mod tests {
                 return Ok(data);
             }
             if read_len == 104 {
+                if std::mem::take(&mut self.fail_hwinfo_once) {
+                    return Err("simulated HWINFO timeout".into());
+                }
                 let mut hwinfo = vec![0; 104];
                 hwinfo[..8].copy_from_slice(b"HWINFO\0\0");
                 hwinfo[38] = 1;
@@ -1643,6 +1688,7 @@ mod tests {
             block_size: 512,
             boot_stage: 0,
             reconnects: 0,
+            fail_hwinfo_once: false,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1682,6 +1728,7 @@ mod tests {
             block_size: 512,
             boot_stage: 0,
             reconnects: 0,
+            fail_hwinfo_once: false,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1746,6 +1793,7 @@ mod tests {
             block_size: 512,
             boot_stage: 0,
             reconnects: 0,
+            fail_hwinfo_once: false,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1789,6 +1837,7 @@ mod tests {
             block_size: 512,
             boot_stage: 0,
             reconnects: 0,
+            fail_hwinfo_once: false,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1822,6 +1871,7 @@ mod tests {
             block_size: 512,
             boot_stage: 0,
             reconnects: 0,
+            fail_hwinfo_once: false,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -2366,14 +2416,33 @@ mod tests {
 
     #[test]
     fn no_updater_skips_updater_components() {
-        let (img, mut metas) = plan_image_parts();
-        metas[3] = make_meta(
-            "image.target.rootfs",
-            "ubiroot:rootfs",
-            1536,
-            512,
-            crc32fast::hash(&img[1536..2048]),
-        );
+        let header_size = crate::image::parser::FW_HEADER_SIZE;
+        let mut img = vec![0u8; header_size + 4 * 512];
+        img[..6].copy_from_slice(b"AIC.FW");
+        img[200..208].copy_from_slice(b"spi-nand");
+        let metas = [
+            ("image.info", "", 0, header_size),
+            ("image.updater.ddr", "", header_size, 512),
+            ("image.updater.spl", "", header_size + 512, 512),
+            ("image.updater.uboot", "", header_size + 1024, 512),
+            (
+                "image.target.rootfs",
+                "ubiroot:rootfs",
+                header_size + 1536,
+                512,
+            ),
+        ]
+        .map(|(name, partition, offset, size)| {
+            let mut meta = make_meta(
+                name,
+                partition,
+                offset as u32,
+                size as u32,
+                crc32fast::hash(&img[offset..offset + size]),
+            );
+            meta.bytes[112..136].fill(0);
+            meta
+        });
         let opts = BurnOptions {
             selected_parts: vec!["ubiroot:rootfs".to_string()],
             partition_upgrade: true,
@@ -2400,6 +2469,29 @@ mod tests {
             vec![UPG_MODE_PARTITION_UPGRADE]
         );
         assert_eq!(dev.transport_mut().reconnects, 0);
+    }
+
+    #[test]
+    fn failed_bootloader_probe_leaves_a_fresh_attempt_possible() {
+        let (img, metas) = plan_image_parts();
+        let options = BurnOptions {
+            selected_parts: vec!["os".into()],
+            partition_upgrade: true,
+            no_updater: true,
+            reset_after_burn: false,
+            ..Default::default()
+        };
+        let mut dev = mock_device();
+        dev.transport_mut().fail_hwinfo_once = true;
+        dev.transport_mut().boot_stage = 1;
+        let err = dev
+            .burn_image_with_options(&img, &metas, &options, None)
+            .unwrap_err();
+        assert!(err.contains("HWINFO probe failed: simulated HWINFO timeout"));
+        assert!(dev.transport_mut().upg_modes.is_empty());
+        dev.burn_image_with_options(&img, &metas, &options, None)
+            .unwrap();
+        assert_eq!(dev.transport_mut().upg_modes, [UPG_MODE_PARTITION_UPGRADE]);
     }
 
     #[test]

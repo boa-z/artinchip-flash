@@ -25,6 +25,7 @@ pub(super) struct BurnForm {
     partition: bool,
     no_updater: bool,
     no_reset: bool,
+    capture_json: bool,
     log_file: Option<PathBuf>,
 }
 
@@ -48,6 +49,7 @@ impl BurnForm {
 pub(super) struct PreparedBurn {
     pub(super) path: PathBuf,
     pub(super) log_file: Option<PathBuf>,
+    pub(super) capture_json: bool,
     target: Result<Target, String>,
     plan: BurnPlan,
     data: Vec<u8>,
@@ -160,6 +162,7 @@ impl GuiApp {
             )
         });
         let log_file = self.burn_form.log_file.clone();
+        let capture_json = self.burn_form.capture_json;
         self.burn_preview = None;
         self.start_task(move || {
             if options.partition_upgrade && options.force_upgrade {
@@ -196,6 +199,7 @@ impl GuiApp {
                 options,
                 erase,
                 log_file,
+                capture_json,
             })))
         });
     }
@@ -235,6 +239,10 @@ impl GuiApp {
             );
         });
         ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.burn_form.capture_json,
+                text("Capture burn events as JSON", "记录烧录 JSON 事件"),
+            );
             if ui
                 .button(text("Choose burn log…", "选择烧录日志…"))
                 .clicked()
@@ -290,6 +298,9 @@ impl GuiApp {
                 for line in device::format_plan_lines(&preview.plan) {
                     ui.monospace(line);
                 }
+                if ui.button(text("Copy plan JSON", "复制计划 JSON")).clicked() {
+                    ui.ctx().copy_text(preview.plan.to_json().to_string());
+                }
                 ui.label(format!(
                     "{}: {}",
                     text("Reset after burn", "烧录后复位"),
@@ -338,6 +349,7 @@ mod tests {
             partition: true,
             no_updater: true,
             no_reset: true,
+            capture_json: false,
             log_file: None,
         };
         let options = form.options(vec!["ubiroot:rootfs".into()], false, 60);

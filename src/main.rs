@@ -798,30 +798,7 @@ fn cmd_burn(flags: BurnFlags) {
     };
     if plan {
         if json {
-            let components: Vec<_> = burn_plan
-                .components
-                .iter()
-                .map(|component| {
-                    serde_json::json!({
-                        "kind": component.kind,
-                        "name": component.name,
-                        "partition": component.partition,
-                        "media": component.media,
-                        "size": component.size,
-                        "crc": format!("{:08x}", component.crc),
-                        "selected": component.selected,
-                    })
-                })
-                .collect();
-            println!(
-                "{}",
-                serde_json::json!({
-                    "mode": burn_plan.mode,
-                    "mode_name": burn_plan.mode_name(),
-                    "total_bytes": burn_plan.total_bytes,
-                    "components": components,
-                })
-            );
+            println!("{}", burn_plan.to_json());
         } else {
             for line in artinchip_flash::device::format_plan_lines(&burn_plan) {
                 println!("{}", line);
@@ -1015,7 +992,7 @@ fn burn_with_device<T: UpgTransport>(
     let mut callback = |event: BurnEvent| {
         let elapsed = started.elapsed();
         if json {
-            let value = burn_event_json_timed(&event, elapsed);
+            let value = event.to_json(elapsed);
             println!("{}", value);
             log_lines.push(value.to_string());
         } else {
@@ -1082,47 +1059,6 @@ fn format_elapsed(elapsed: std::time::Duration) -> String {
         elapsed.as_secs() / 60,
         elapsed.as_secs() % 60
     )
-}
-
-#[allow(dead_code)]
-fn burn_event_json(event: &BurnEvent) -> serde_json::Value {
-    burn_event_json_timed(event, std::time::Duration::ZERO)
-}
-
-fn burn_event_json_timed(event: &BurnEvent, elapsed: std::time::Duration) -> serde_json::Value {
-    let elapsed_secs = elapsed.as_secs_f64();
-    match event {
-        BurnEvent::Log(line) => {
-            serde_json::json!({ "type": "log", "line": line, "elapsed_secs": elapsed_secs })
-        }
-        BurnEvent::Stage(line) => {
-            serde_json::json!({ "type": "stage", "line": line, "elapsed_secs": elapsed_secs })
-        }
-        BurnEvent::ComponentStarted {
-            name,
-            partition,
-            size,
-        } => {
-            serde_json::json!({ "type": "component_started", "name": name, "partition": partition, "size": size, "elapsed_secs": elapsed_secs })
-        }
-        BurnEvent::ComponentProgress { name, sent, total } => {
-            serde_json::json!({ "type": "component_progress", "name": name, "sent": sent, "total": total, "elapsed_secs": elapsed_secs, "rate_bps": rate_bps(*sent, elapsed) })
-        }
-        BurnEvent::OverallProgress { sent, total } => {
-            serde_json::json!({ "type": "overall_progress", "sent": sent, "total": total, "elapsed_secs": elapsed_secs, "rate_bps": rate_bps(*sent, elapsed) })
-        }
-        BurnEvent::ComponentFinished { name } => {
-            serde_json::json!({ "type": "component_finished", "name": name, "elapsed_secs": elapsed_secs })
-        }
-        BurnEvent::Finished => {
-            serde_json::json!({ "type": "finished", "elapsed_secs": elapsed_secs })
-        }
-    }
-}
-
-fn rate_bps(sent: usize, elapsed: std::time::Duration) -> f64 {
-    let secs = elapsed.as_secs_f64().max(0.001);
-    sent as f64 / secs
 }
 
 /// Run `f` against an opened native device; print the error and exit 1.
