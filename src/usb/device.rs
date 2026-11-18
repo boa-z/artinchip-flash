@@ -44,7 +44,7 @@ const START_WRITE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use crate::device::{BurnCallback, BurnEvent, BurnOptions};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceInfo {
     pub bus_number: u8,
     pub address: u8,
@@ -76,6 +76,7 @@ pub enum DeviceSelector {
     Unique,
     /// Stable physical USB port path, e.g. `9-2`.
     PortPath(String),
+    PhysicalPort(u8, String),
     /// Volatile bus:address pair, e.g. `1:45`.
     BusAddress(u8, u8),
 }
@@ -128,10 +129,14 @@ fn select_candidate(
                 describe(many)
             )),
         },
-        DeviceSelector::PortPath(path) => {
+        DeviceSelector::PortPath(path) | DeviceSelector::PhysicalPort(_, path) => {
             let found: Vec<_> = candidates
                 .iter()
-                .filter(|(_, _, candidate_path)| candidate_path == path)
+                .filter(|(bus, _, candidate_path)| {
+                    !path.is_empty()
+                        && candidate_path == path
+                        && !matches!(selector, DeviceSelector::PhysicalPort(wanted, _) if wanted != bus)
+                })
                 .collect();
             match found.as_slice() {
                 [one] => Ok((one.0, one.1)),
@@ -229,6 +234,24 @@ impl UpgDevice<UsbTransport> {
 
     pub fn scan_devices_libusb() -> Result<Vec<DeviceInfo>, String> {
         scan_devices_libusb()
+    }
+
+    pub fn scan_selectable_devices() -> Result<Vec<DeviceInfo>, String> {
+        let devices = scan_devices_libusb()?;
+        #[cfg(target_os = "macos")]
+        if let Ok(statuses) = scan_devices_macos_ioreg() {
+            let mut devices = devices;
+            for device in &mut devices {
+                if let Some(status) = statuses.iter().find(|status| {
+                    !status.ready && status.address != 0 && status.address == device.address
+                }) {
+                    device.ready = false;
+                    device.status.clone_from(&status.status);
+                }
+            }
+            return Ok(devices);
+        }
+        Ok(devices)
     }
 
     pub fn scan_devices_fast() -> Result<Vec<DeviceInfo>, String> {
@@ -425,11 +448,10 @@ impl UsbTransport {
     fn reopen(&mut self) -> Result<(), String> {
         // Re-select by the stable physical port path.  Never fall back to
         // "first device": that could silently burn a different board.
-        let selector = if self.port_path.is_empty() {
-            DeviceSelector::BusAddress(self.bus_number, self.address)
-        } else {
-            DeviceSelector::PortPath(self.port_path.clone())
-        };
+        if self.port_path.is_empty() {
+            return Err("Cannot reconnect safely without a physical USB port path".to_string());
+        }
+        let selector = DeviceSelector::PhysicalPort(self.bus_number, self.port_path.clone());
         let replacement =
             UsbTransport::open_matching_with_lock(selector, false, self._access_lock.clone())?;
         if !self.port_path.is_empty() && replacement.port_path != self.port_path {
@@ -1319,5 +1341,19 @@ mod tests {
             (1, 10)
         );
         assert!(select_candidate(&DeviceSelector::BusAddress(1, 99), &candidates).is_err());
+    }
+
+    #[test]
+    fn physical_selector_follows_address_changes_without_following_another_bus_or_port() {
+        let selector = DeviceSelector::PhysicalPort(1, "9-2".to_owned());
+        let before = [(1, 10, "9-2".to_owned())];
+        let after = [
+            (1, 10, "9-3".to_owned()),
+            (2, 21, "9-2".to_owned()),
+            (1, 22, "9-2".to_owned()),
+        ];
+        assert_eq!(select_candidate(&selector, &before), Ok((1, 10)));
+        assert_eq!(select_candidate(&selector, &after), Ok((1, 22)));
+        assert!(select_candidate(&selector, &after[..2]).is_err());
     }
 }

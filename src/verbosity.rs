@@ -1,6 +1,29 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, OnceLock};
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
+static GUI_OUTPUT: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+static DROPPED: AtomicBool = AtomicBool::new(false);
+
+pub fn gui_output() -> mpsc::Receiver<String> {
+    let (sender, receiver) = mpsc::sync_channel(2048);
+    let _ = GUI_OUTPUT.set(sender);
+    receiver
+}
+
+pub fn take_dropped_output() -> bool {
+    DROPPED.swap(false, Ordering::Relaxed)
+}
+
+pub fn emit(args: std::fmt::Arguments<'_>) {
+    if let Some(sender) = GUI_OUTPUT.get() {
+        if sender.try_send(args.to_string()).is_err() {
+            DROPPED.store(true, Ordering::Relaxed);
+        }
+    } else {
+        eprintln!("{args}");
+    }
+}
 
 /// Enable (`true`) or disable verbose transport-level logging.
 ///
@@ -20,7 +43,7 @@ pub fn verbose() -> bool {
 macro_rules! log_verbose {
     ($($arg:tt)*) => {
         if $crate::verbosity::verbose() {
-            eprintln!($($arg)*);
+            $crate::verbosity::emit(format_args!($($arg)*));
         }
     };
 }

@@ -305,12 +305,18 @@ impl<T: UpgTransport> UpgDevice<T> {
     /// stdout. Callers now render these lines themselves.
     pub fn device_info_lines(&mut self) -> Result<Vec<String>, String> {
         let hwinfo = self.get_hwinfo()?;
+        let stage = match hwinfo.boot_stage() {
+            0 => "ROM/BROM",
+            1 => "U-Boot upgrade",
+            _ => "unknown",
+        };
         let chipid = hwinfo.chipid_val();
         let mut lines = vec![
             format!("Magic:        {}", hwinfo.magic_str()),
             format!("Init mode:    {:#x}", hwinfo.init_mode()),
             format!("Current mode: {:#x}", hwinfo.curr_mode()),
             format!("Boot stage:   {}", hwinfo.boot_stage()),
+            format!("Boot phase:   {}", stage),
             format!(
                 "Chip ID:      {:08x} {:08x} {:08x} {:08x}",
                 chipid[0], chipid[1], chipid[2], chipid[3]
@@ -324,6 +330,35 @@ impl<T: UpgTransport> UpgDevice<T> {
 
     pub fn device_info_text(&mut self) -> Result<String, String> {
         Ok(self.device_info_lines()?.join("\n"))
+    }
+
+    pub fn verify_upgrade_stage(&mut self, no_updater: bool) -> Result<String, String> {
+        let info = self
+            .get_hwinfo()
+            .map_err(|error| format!("HWINFO probe failed: {error}"))?;
+        if info.magic_str() != "HWINFO" {
+            return Err(format!(
+                "Unrecognized HWINFO signature {:?}; no firmware sent",
+                info.magic_str()
+            ));
+        }
+        let expected = u32::from(no_updater);
+        let phase = if no_updater {
+            "U-Boot upgrade"
+        } else {
+            "ROM/BROM"
+        };
+        if info.boot_stage() != expected {
+            return Err(format!(
+                "Expected {phase} (Boot stage={expected}), got Boot stage={}; no firmware sent",
+                info.boot_stage()
+            ));
+        }
+        Ok(format!(
+            "{phase}, Boot stage={}, Init mode={:#x}",
+            info.boot_stage(),
+            info.init_mode()
+        ))
     }
 
     pub fn set_upg_cfg(&mut self, mode: u8) -> Result<(), String> {
@@ -614,6 +649,11 @@ impl<T: UpgTransport> UpgDevice<T> {
     ) -> Result<(), String> {
         check_cancelled(options, &mut callback)?;
         let plan = plan_burn(img_data, metas, options)?;
+        if options.no_updater {
+            let stage = self.verify_upgrade_stage(true)?;
+            emit(&mut callback, BurnEvent::Log(stage));
+            check_cancelled(options, &mut callback)?;
+        }
         let classified = classify_components(metas, &options.selected_parts);
         for line in format_plan_lines(&plan) {
             emit(&mut callback, BurnEvent::Log(line));
@@ -729,6 +769,7 @@ impl<T: UpgTransport> UpgDevice<T> {
             );
         }
 
+        check_cancelled(options, &mut callback)?;
         emit(
             &mut callback,
             BurnEvent::Stage(format!("Set {}", plan.mode_name())),
@@ -906,7 +947,7 @@ impl<T: UpgTransport> UpgDevice<T> {
             let chunk_size = chunk_end - data_sent;
             let chunk_data = &img_data[chunk_offset..chunk_offset + chunk_size];
 
-            if chunk_size % alignment == 0 {
+            if chunk_size.is_multiple_of(alignment) {
                 self.write_fwc_data_chunk(chunk_data, CswPolicy::Required)?;
             } else {
                 let mut padded = chunk_data.to_vec();
@@ -1310,6 +1351,13 @@ pub fn format_plan_lines(plan: &BurnPlan) -> Vec<String> {
     lines
 }
 
+pub fn validate_erase_plan(plan: &BurnPlan, erase_all: bool) -> Result<(), String> {
+    if erase_all && plan.mode == UPG_MODE_PARTITION_UPGRADE {
+        return Err("Partition upgrade cannot be combined with full-chip erase".to_string());
+    }
+    Ok(())
+}
+
 fn emit(callback: &mut Option<&mut BurnCallback<'_>>, event: BurnEvent) {
     if let Some(callback) = callback.as_deref_mut() {
         callback(event);
@@ -1355,6 +1403,8 @@ mod tests {
         panic_on_use: bool,
         max_chunk: usize,
         block_size: u32,
+        boot_stage: u8,
+        reconnects: usize,
         /// `SET_UPG_CFG` mode bytes observed on the wire (32-byte cfg payload).
         upg_modes: Vec<u8>,
         /// Whether any write payload contained the `reset` shell command.
@@ -1410,6 +1460,13 @@ mod tests {
             if read_len as usize == 16 {
                 return Ok(Self::ok_resp_header());
             }
+            if read_len == 104 {
+                let mut hwinfo = vec![0; 104];
+                hwinfo[..8].copy_from_slice(b"HWINFO\0\0");
+                hwinfo[38] = 1;
+                hwinfo[40] = self.boot_stage;
+                return Ok(hwinfo);
+            }
             if read_len as usize == 4 {
                 let cmd = self.payloads.last().and_then(|payload| payload.get(6));
                 let value = match cmd.copied() {
@@ -1431,6 +1488,7 @@ mod tests {
         }
 
         fn reconnect(&mut self, _timeout: Duration) -> Result<(), String> {
+            self.reconnects += 1;
             Ok(())
         }
 
@@ -1500,6 +1558,8 @@ mod tests {
             panic_on_use: true,
             max_chunk: 512,
             block_size: 512,
+            boot_stage: 0,
+            reconnects: 0,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1537,6 +1597,8 @@ mod tests {
             panic_on_use: false,
             max_chunk: 512,
             block_size: 512,
+            boot_stage: 0,
+            reconnects: 0,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1599,6 +1661,8 @@ mod tests {
             panic_on_use: false,
             max_chunk: 4096,
             block_size: 512,
+            boot_stage: 0,
+            reconnects: 0,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1640,6 +1704,8 @@ mod tests {
             panic_on_use: false,
             max_chunk: 4096,
             block_size: 512,
+            boot_stage: 0,
+            reconnects: 0,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -1671,6 +1737,8 @@ mod tests {
             panic_on_use: false,
             max_chunk: 4096,
             block_size: 512,
+            boot_stage: 0,
+            reconnects: 0,
             upg_modes: Vec::new(),
             saw_reset: false,
             payloads: Vec::new(),
@@ -2218,15 +2286,23 @@ mod tests {
 
     #[test]
     fn no_updater_skips_updater_components() {
-        let (img, metas) = plan_image_parts();
+        let (img, mut metas) = plan_image_parts();
+        metas[3] = make_meta(
+            "image.target.rootfs",
+            "ubiroot:rootfs",
+            1536,
+            512,
+            crc32fast::hash(&img[1536..2048]),
+        );
         let opts = BurnOptions {
-            selected_parts: vec!["os".to_string()],
+            selected_parts: vec!["ubiroot:rootfs".to_string()],
             partition_upgrade: true,
             no_updater: true,
             reset_after_burn: false,
             ..Default::default()
         };
         let mut dev = mock_device();
+        dev.transport_mut().boot_stage = 1;
         let mut started = Vec::new();
         let mut cb = |event: BurnEvent| {
             if let BurnEvent::ComponentStarted { name, .. } = event {
@@ -2237,11 +2313,39 @@ mod tests {
             .expect("no-updater burn must succeed");
         assert_eq!(
             started,
-            vec!["image.info".to_string(), "image.target.os".to_string()]
+            vec!["image.info".to_string(), "image.target.rootfs".to_string()]
         );
         assert_eq!(
             dev.transport_mut().upg_modes,
             vec![UPG_MODE_PARTITION_UPGRADE]
         );
+        assert_eq!(dev.transport_mut().reconnects, 0);
+    }
+
+    #[test]
+    fn stage_mismatch_stops_before_config_or_components() {
+        let (img, metas) = plan_image_parts();
+        let options = BurnOptions {
+            selected_parts: vec!["os".into()],
+            partition_upgrade: true,
+            no_updater: true,
+            ..Default::default()
+        };
+        for stage in [0, 2, u8::MAX] {
+            let mut dev = mock_device();
+            dev.transport_mut().boot_stage = stage;
+            let err = dev
+                .burn_image_with_options(&img, &metas, &options, None)
+                .unwrap_err();
+            assert!(err.contains(&format!("got Boot stage={stage}")));
+            assert_eq!(dev.transport_mut().writes, 1);
+            assert!(dev.transport_mut().upg_modes.is_empty());
+        }
+        let mut dev = mock_device();
+        assert!(dev.verify_upgrade_stage(false).is_ok());
+        dev.transport_mut().boot_stage = 1;
+        assert!(dev.verify_upgrade_stage(false).is_err());
+        let plan = plan_burn(&img, &metas, &options).unwrap();
+        assert!(validate_erase_plan(&plan, true).is_err());
     }
 }

@@ -39,6 +39,31 @@ struct Cli {
     command: Commands,
 }
 
+#[cfg(test)]
+mod gui_parity_tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn every_cli_subcommand_has_one_documented_gui_entry() {
+        let matrix = include_str!("../docs/gui-cli-parity.md");
+        let command = Cli::command();
+        let names = command
+            .get_subcommands()
+            .map(|command| command.get_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), 22);
+        for name in names {
+            let row = format!("| `{name}` |");
+            assert_eq!(
+                matrix.lines().filter(|line| line.starts_with(&row)).count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Scan for connected ArtInChip USB devices
@@ -760,7 +785,11 @@ fn cmd_burn(flags: BurnFlags) {
         reset_after_burn: !no_reset && !force_upgrade,
         ..Default::default()
     };
-    let burn_plan = match artinchip_flash::device::plan_burn(&img_data, &metas, &plan_options) {
+    let burn_plan = match artinchip_flash::device::plan_burn(&img_data, &metas, &plan_options)
+        .and_then(|plan| {
+            artinchip_flash::device::validate_erase_plan(&plan, erase_all)?;
+            Ok(plan)
+        }) {
         Ok(plan) => plan,
         Err(e) => {
             eprintln!("Error: {}", e);

@@ -222,9 +222,12 @@ official package.
 cargo run --bin artinchip-flash-gui
 ```
 
+See the [22-command GUI parity matrix](docs/gui-cli-parity.md) for entry points, options, and verification status. For a D213 already in U-Boot upgrade mode, query Device info, select `ubiroot:rootfs`, choose **Partition upgrade** and **U-Boot (stage 1): skip RAM updater**, then verify mode `0x01` in the preview.
+
 Implemented GUI features:
 
-- USB device scan and device info display for VID `0x33C3`, PID `0x6677`.
+- USB discovery and device info for VID `0x33C3`, PID `0x6677`, with physical port pinning for burning.
+- Native USB/UART debug operations and structured diagnostic JSON export.
 - Transport selector (USB or UART) with serial port list/refresh, initial
   baudrate and optional max baudrate negotiation.
 - UART interactive monitor: stream device console output, send commands,

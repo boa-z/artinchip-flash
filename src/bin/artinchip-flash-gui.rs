@@ -22,13 +22,22 @@ use artinchip_flash::services::{self, UartSpec};
 use artinchip_flash::standalone;
 use artinchip_flash::uart::{SerialPortInfo, UartDevice, UartMonitor, UartOptions};
 use artinchip_flash::update::{self, UpdateChannel};
-use artinchip_flash::usb::device::{AicDevice, BurnEvent, BurnOptions, DeviceInfo};
+use artinchip_flash::usb::device::{AicDevice, BurnEvent, BurnOptions, DeviceInfo, DeviceSelector};
 use artinchip_flash::verbosity;
 use eframe::egui;
+
+#[path = "gui/burn.rs"]
+mod burn;
+#[path = "gui/diagnostics.rs"]
+mod diagnostics;
+#[path = "gui/native.rs"]
+mod native;
+use burn::{bilingual, usb_selector};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Tab {
     Burn,
+    Debug,
     Tools,
     Settings,
 }
@@ -58,6 +67,10 @@ impl TransportKind {
 
 enum WorkerEvent {
     Burn(BurnEvent),
+    BurnPreview(Box<burn::PreparedBurn>),
+    NativePreview(Box<native::Pending>),
+    NativeResult(String),
+    Structured(serde_json::Value),
     ToolOutput(String),
     Error(String),
     Done,
@@ -66,11 +79,10 @@ enum WorkerEvent {
 #[derive(Clone, Copy, Debug)]
 enum NotReadyContext {
     Scan,
-    BurnCancelled,
     DeviceInfoCancelled,
 }
 
-type DeviceScanResult = (Result<Vec<DeviceInfo>, String>, bool);
+type DeviceScanResult = Result<Vec<DeviceInfo>, String>;
 
 struct GuiApp {
     config: AppConfig,
@@ -99,13 +111,23 @@ struct GuiApp {
     /// stops ticking. `None` before the first burn of this session.
     burn_finished_elapsed: Option<Duration>,
     worker_is_burn: bool,
-    auto_started_for_device: bool,
+    burn_form: burn::BurnForm,
+    burn_preview: Option<Box<burn::PreparedBurn>>,
+    burn_log_file: Option<(PathBuf, Vec<String>)>,
+    verbose_rx: Receiver<String>,
+    native_form: native::NativeForm,
+    native_result: Option<String>,
+    official_pending: Option<(PathBuf, Vec<String>)>,
+    update_url: Option<String>,
+    structured: Option<serde_json::Value>,
+    last_scan: Instant,
     rx: Option<Receiver<WorkerEvent>>,
     scan_rx: Option<Receiver<DeviceScanResult>>,
     serial_scan_rx: Option<Receiver<Result<Vec<SerialPortInfo>, String>>>,
     device_scan_in_progress: bool,
     monitor: Option<UartMonitor>,
     monitor_input: String,
+    monitor_enter_on_connect: bool,
     official_args: OfficialArgs,
     settings_path: PathBuf,
     log_started_at: Instant,
@@ -117,7 +139,10 @@ struct GuiApp {
 impl GuiApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_font(&cc.egui_ctx);
-        let config = AppConfig::load_default();
+        let mut config = AppConfig::load_default();
+        config.erase_all = false;
+        config.force_upgrade = false;
+        let verbose_rx = verbosity::gui_output();
         verbosity::set_verbose(config.verbose);
         let settings_path = config.app_dir.join("config.ini");
         let image_history = load_image_history(&config.app_dir);
@@ -151,13 +176,23 @@ impl GuiApp {
             burn_error: None,
             burn_finished_elapsed: None,
             worker_is_burn: false,
-            auto_started_for_device: false,
+            burn_form: burn::BurnForm::default(),
+            burn_preview: None,
+            burn_log_file: None,
+            verbose_rx,
+            native_form: native::NativeForm::default(),
+            native_result: None,
+            official_pending: None,
+            update_url: None,
+            structured: None,
+            last_scan: Instant::now(),
             rx: None,
             scan_rx: None,
             serial_scan_rx: None,
             device_scan_in_progress: false,
             monitor: None,
             monitor_input: String::new(),
+            monitor_enter_on_connect: false,
             settings_path,
             log_started_at: Instant::now(),
             update_rx: None,
@@ -167,7 +202,7 @@ impl GuiApp {
         if let Some(path) = app.config.image_path.clone() {
             app.load_image_summary(path, false);
         }
-        app.start_device_scan(cc.egui_ctx.clone(), false);
+        app.start_device_scan(cc.egui_ctx.clone());
         // Auto update check on startup (24h throttle, non-blocking).
         if app.config.auto_check_update
             && !update_recently_checked(app.config.last_update_check_unix)
@@ -185,8 +220,8 @@ impl GuiApp {
         tr(self.lang(), msg)
     }
 
-    fn start_device_scan(&mut self, ctx: egui::Context, allow_auto_burn: bool) {
-        if self.device_scan_in_progress {
+    fn start_device_scan(&mut self, ctx: egui::Context) {
+        if self.device_scan_in_progress || self.busy {
             return;
         }
         if self.transport == TransportKind::Uart {
@@ -197,8 +232,8 @@ impl GuiApp {
         self.scan_rx = Some(rx);
         self.device_scan_in_progress = true;
         thread::spawn(move || {
-            let result = AicDevice::scan_devices();
-            let _ = tx.send((result, allow_auto_burn));
+            let result = AicDevice::scan_selectable_devices();
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
@@ -237,6 +272,8 @@ impl GuiApp {
         self.update_check_in_progress = false;
         match result {
             Ok(status) => {
+                self.structured = serde_json::from_str(&status.to_json()).ok();
+                self.update_url = Some(status.html_url.clone());
                 self.config.last_update_check_unix = current_unix_secs();
                 let _ = self.config.save_to(&self.settings_path);
                 if status.update_available {
@@ -292,13 +329,7 @@ impl GuiApp {
                     self.selected_serial_port = self
                         .serial_ports
                         .iter()
-                        .position(|port| !configured.is_empty() && port.port_name == configured)
-                        .or(Some(0));
-                    if configured.is_empty() {
-                        if let Some(port) = self.serial_ports.first() {
-                            self.config.serial_port = port.port_name.clone();
-                        }
-                    }
+                        .position(|port| port.port_name == configured);
                     let summary = match self.lang() {
                         Language::ZhCn => {
                             format!("扫描完成：发现 {} 个串口", self.serial_ports.len())
@@ -314,17 +345,26 @@ impl GuiApp {
         }
     }
 
-    fn apply_device_scan(
-        &mut self,
-        result: Result<Vec<DeviceInfo>, String>,
-        allow_auto_burn: bool,
-    ) {
+    fn apply_device_scan(&mut self, result: Result<Vec<DeviceInfo>, String>) {
         match result {
             Ok(devices) => {
+                if self.devices == devices {
+                    return;
+                }
+                let selection = self
+                    .selected_device
+                    .and_then(|index| self.devices.get(index));
+                let pinned = selection.and_then(|device| {
+                    devices.iter().position(|candidate| {
+                        !device.port_path.is_empty()
+                            && candidate.bus_number == device.bus_number
+                            && candidate.port_path == device.port_path
+                    })
+                });
+                self.selected_device = pinned;
                 self.devices = devices;
                 if self.devices.is_empty() {
                     self.selected_device = None;
-                    self.auto_started_for_device = false;
                     self.log(format!(
                         "{}: {}",
                         self.t(Msg::Scan),
@@ -333,11 +373,6 @@ impl GuiApp {
                 } else {
                     let ready_count = self.devices.iter().filter(|device| device.ready).count();
                     let not_ready_count = self.devices.len().saturating_sub(ready_count);
-                    self.selected_device = self
-                        .devices
-                        .iter()
-                        .position(|device| device.ready)
-                        .or(Some(0));
                     self.log(scan_summary(
                         self.lang(),
                         self.devices.len(),
@@ -352,21 +387,6 @@ impl GuiApp {
                         .collect::<Vec<_>>();
                     for device in &not_ready_devices {
                         self.log_not_ready_device(device, NotReadyContext::Scan);
-                    }
-                    if allow_auto_burn
-                        && self.config.auto_burn
-                        && !self.auto_started_for_device
-                        && self.image_summary.is_some()
-                        && ready_count > 0
-                    {
-                        self.auto_started_for_device = true;
-                        self.start_burn();
-                    } else if allow_auto_burn
-                        && self.config.auto_burn
-                        && self.image_summary.is_some()
-                        && ready_count == 0
-                    {
-                        self.log(auto_burn_skipped(self.lang()));
                     }
                 }
             }
@@ -483,78 +503,12 @@ impl GuiApp {
         }
     }
 
-    fn start_burn(&mut self) {
+    fn start_burn(&mut self, prepared: burn::PreparedBurn) {
         if self.busy {
             return;
         }
-        if self.transport == TransportKind::Uart {
-            self.stop_monitor();
-        }
-        let Some(path) = self.config.image_path.clone() else {
-            self.log(self.t(Msg::SelectImageFirst));
-            return;
-        };
-        let selected_device = self
-            .selected_device
-            .and_then(|idx| self.devices.get(idx).cloned());
-        let use_uart = self.transport == TransportKind::Uart;
-        if !use_uart {
-            if let Some(device) = &selected_device {
-                if !device.ready {
-                    self.log_not_ready_device(device, NotReadyContext::BurnCancelled);
-                    return;
-                }
-            } else if !self.devices.is_empty() && self.devices.iter().all(|device| !device.ready) {
-                self.log(burn_cancelled_no_ready(self.lang()));
-                return;
-            }
-        }
-        let selected_parts = self.selected_parts.clone();
-        let force_upgrade = self.config.force_upgrade;
-        let erase_all = self.config.erase_all;
-        let erase_media_cfg = self.config.erase_media.clone();
-        let upgcmd_path = self.config.upgcmd_path.clone();
-        let erase_baud = if self.config.serial_speed > 0 {
-            self.config.serial_speed.to_string()
-        } else {
-            String::new()
-        };
-        // Transport selectors for the pre-burn erase (`upgcmd -d/-u/-b`透传):
-        // USB passes the selected device as `bus:port`, UART passes the port.
-        let erase_device = selected_device
-            .as_ref()
-            .map(|d| {
-                let port = if d.port_path.is_empty() {
-                    d.address.to_string()
-                } else {
-                    d.port_path.clone()
-                };
-                format!("{}:{}", d.bus_number, port)
-            })
-            .unwrap_or_default();
-        let erase_uart = if use_uart {
-            let port = self.selected_serial_port_name();
-            if port.eq_ignore_ascii_case("auto") || port.trim().is_empty() {
-                String::new()
-            } else {
-                port
-            }
-        } else {
-            String::new()
-        };
-        let reset_after_burn = !force_upgrade;
-        let timeout = Duration::from_secs(self.config.burn_timeout_secs.max(1));
-        let adb_scan = self.config.adb_scan && !use_uart;
-        let aiburn_dir = self.config.aiburn_dir.clone();
-        let lang = self.lang();
-        let uart_port = self.selected_serial_port_name();
-        let uart_options = UartOptions {
-            baudrate: self.config.serial_baud.max(1200),
-            max_baudrate: (self.config.serial_speed > self.config.serial_baud)
-                .then_some(self.config.serial_speed),
-            auto_enter: self.config.serial_auto_enter,
-            ..Default::default()
-        };
+        self.stop_monitor();
+        self.burn_log_file = prepared.log_file.clone().map(|path| (path, Vec::new()));
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
@@ -574,108 +528,11 @@ impl GuiApp {
         self.log(format!(
             "{} {} ...",
             self.t(Msg::BurnImageFile),
-            path.display()
+            prepared.path.display()
         ));
-        if use_uart && self.config.serial_auto_enter {
-            self.log(match lang {
-                Language::ZhCn => {
-                    "连接 UART 时若设备未处于升级模式，将自动发送 `aicupg gotobl` / `aicupg uart 0`；必要时请复位设备".to_string()
-                }
-                Language::En => {
-                    "If the device is not in upgrade mode, the tool will send `aicupg gotobl` / `aicupg uart 0`; reset the board if needed".to_string()
-                }
-            });
-        }
 
         thread::spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let (data, header, metas, _summary) = parser::read_image(&path)?;
-                let options = BurnOptions {
-                    selected_parts,
-                    reset_after_burn,
-                    burn_timeout: timeout,
-                    cancel: Some(cancel),
-                    force_upgrade,
-                    partition_upgrade: false,
-                    no_updater: false,
-                };
-                let plan = artinchip_flash::device::plan_burn(&data, &metas, &options)?;
-                if erase_all
-                    && plan.mode == artinchip_flash::protocol::commands::UPG_MODE_PARTITION_UPGRADE
-                {
-                    return Err(
-                        "Partition selection cannot be combined with full-chip erase".to_string(),
-                    );
-                }
-                if adb_scan {
-                    let _ = tx.send(WorkerEvent::ToolOutput(
-                        tr(lang, Msg::StartAdbScan).to_string(),
-                    ));
-                    match official::run_adb_enter_upgrade(&aiburn_dir) {
-                        Ok(text) if !text.trim().is_empty() => {
-                            let _ = tx.send(WorkerEvent::ToolOutput(text));
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            let _ = tx.send(WorkerEvent::ToolOutput(format!(
-                                "{}: {}",
-                                tr(lang, Msg::AdbScanFailed),
-                                e
-                            )));
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(700));
-                }
-                if force_upgrade {
-                    let _ = tx.send(WorkerEvent::ToolOutput(
-                        tr(lang, Msg::ForceUpgradeNote).to_string(),
-                    ));
-                }
-                // Pre-burn full-chip erase via the official backend (same
-                // `upgcmd flasherase`透传 as the Tools page). Native erase is
-                // not implemented, so this runs *before* opening the device.
-                if erase_all {
-                    let media = if erase_media_cfg.trim().is_empty() {
-                        header.media_dev_id().to_string()
-                    } else {
-                        erase_media_cfg.trim().to_string()
-                    };
-                    let _ = tx.send(WorkerEvent::ToolOutput(format!(
-                        "flasherase media {} ...",
-                        media
-                    )));
-                    match official::run_pre_burn_erase(
-                        &upgcmd_path,
-                        &media,
-                        Some(&path),
-                        &erase_device,
-                        &erase_uart,
-                        &erase_baud,
-                    ) {
-                        Ok(text) => {
-                            let _ = tx.send(WorkerEvent::ToolOutput(text));
-                        }
-                        Err(e) => {
-                            return Err(format!("Pre-burn erase failed, burn aborted: {}", e));
-                        }
-                    }
-                }
-                let mut callback = |event| {
-                    let _ = tx.send(WorkerEvent::Burn(event));
-                };
-                if use_uart {
-                    let mut dev = open_uart_backend(&uart_port, uart_options)?;
-                    dev.burn_image_with_options(&data, &metas, &options, Some(&mut callback))?;
-                } else {
-                    let mut dev = if let Some(device) = selected_device {
-                        AicDevice::open_by_location(device.bus_number, device.address)?
-                    } else {
-                        AicDevice::open_first()?
-                    };
-                    dev.burn_image_with_options(&data, &metas, &options, Some(&mut callback))?;
-                }
-                Ok(())
-            })();
+            let result = prepared.execute(cancel, &tx);
             if let Err(e) = result {
                 let _ = tx.send(WorkerEvent::Error(e));
             }
@@ -691,6 +548,20 @@ impl GuiApp {
                 Language::En => "Stop requested; aborting after the current chunk…",
             });
         }
+    }
+
+    fn start_task(&mut self, task: impl FnOnce() -> Result<WorkerEvent, String> + Send + 'static) {
+        if self.busy {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.worker_is_burn = false;
+        thread::spawn(move || {
+            let _ = tx.send(task().unwrap_or_else(WorkerEvent::Error));
+            let _ = tx.send(WorkerEvent::Done);
+        });
     }
 
     fn start_read_device_info(&mut self) {
@@ -743,7 +614,7 @@ impl GuiApp {
                     return Ok(text);
                 }
                 let mut dev = if let Some(device) = selected_device {
-                    AicDevice::open_by_location(device.bus_number, device.address)?
+                    AicDevice::open_selector(usb_selector(&device)?)?
                 } else {
                     AicDevice::open_first()?
                 };
@@ -780,61 +651,17 @@ impl GuiApp {
                 return;
             }
         };
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.busy = true;
-        self.worker_is_burn = false;
-        self.log(format!(
-            "{}: {} {}",
-            self.t(Msg::RunCommand),
-            upgcmd.display(),
-            args.join(" ")
-        ));
-        thread::spawn(move || {
-            match official::run_upgcmd(&upgcmd, &args) {
-                Ok(text) => {
-                    let _ = tx.send(WorkerEvent::ToolOutput(text));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerEvent::Error(e));
-                }
-            }
-            let _ = tx.send(WorkerEvent::Done);
-        });
+        self.official_pending = Some((upgcmd, args));
     }
 
     fn start_sd_list(&mut self) {
         if self.busy {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.busy = true;
-        self.worker_is_burn = false;
-        self.log(self.t(Msg::SdListNote));
-        thread::spawn(move || {
-            match sdcard::list_disks() {
-                Ok(disks) => {
-                    let mut text = String::from(
-                        "Physical disks (read-only; writing boot cards is not implemented):\n",
-                    );
-                    if disks.is_empty() {
-                        text.push_str("No physical disks found.\n");
-                    }
-                    for disk in &disks {
-                        text.push_str(&disk.summary());
-                        text.push('\n');
-                    }
-                    text.push_str(
-                        "Note: use official AiBurn to write a boot card; double-check the target id first.\n",
-                    );
-                    let _ = tx.send(WorkerEvent::ToolOutput(text));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerEvent::Error(e));
-                }
-            }
-            let _ = tx.send(WorkerEvent::Done);
+        self.start_task(|| {
+            Ok(WorkerEvent::Structured(diagnostics::disks_json(
+                &sdcard::list_disks()?,
+            )))
         });
     }
 
@@ -852,6 +679,13 @@ impl GuiApp {
     }
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
+        let verbose: Vec<_> = self.verbose_rx.try_iter().take(2048).collect();
+        for message in verbose {
+            self.log(message);
+        }
+        if verbosity::take_dropped_output() {
+            self.log("Verbose log queue filled; some transport messages were omitted");
+        }
         self.poll_device_scan(ctx);
         self.poll_update_check(ctx);
 
@@ -869,9 +703,27 @@ impl GuiApp {
 
         let mut done = false;
         if let Some(rx) = self.rx.take() {
-            while let Ok(event) = rx.try_recv() {
+            loop {
+                let event = match rx.try_recv() {
+                    Ok(event) => event,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if done {
+                            break;
+                        }
+                        self.burn_failed = self.worker_is_burn;
+                        let error = "Background worker stopped unexpectedly".to_owned();
+                        self.burn_error = Some(error.clone());
+                        self.log_error(error);
+                        WorkerEvent::Done
+                    }
+                };
                 match event {
                     WorkerEvent::Burn(event) => self.apply_burn_event(event),
+                    WorkerEvent::BurnPreview(preview) => self.burn_preview = Some(preview),
+                    WorkerEvent::Structured(value) => self.structured = Some(value),
+                    WorkerEvent::NativePreview(task) => self.native_form.pending = Some(task),
+                    WorkerEvent::NativeResult(result) => self.native_result = Some(result),
                     WorkerEvent::ToolOutput(text) => {
                         for line in text.lines() {
                             self.log(line);
@@ -897,6 +749,14 @@ impl GuiApp {
                             self.burn_finished_elapsed = self.burn_started_at.map(|s| s.elapsed());
                             self.burn_started_at = None;
                             self.record_burn_stats();
+                            if let Some((path, lines)) = self.burn_log_file.take() {
+                                match services::write_log_file(&path, &lines) {
+                                    Ok(()) => {
+                                        self.log(format!("Burn log saved: {}", path.display()))
+                                    }
+                                    Err(error) => self.log_error(error),
+                                }
+                            }
                         }
                     }
                 }
@@ -911,8 +771,8 @@ impl GuiApp {
     fn poll_device_scan(&mut self, ctx: &egui::Context) {
         let mut done = false;
         if let Some(rx) = self.scan_rx.take() {
-            while let Ok((result, allow_auto_burn)) = rx.try_recv() {
-                self.apply_device_scan(result, allow_auto_burn);
+            while let Ok(result) = rx.try_recv() {
+                self.apply_device_scan(result);
                 self.device_scan_in_progress = false;
                 done = true;
                 ctx.request_repaint();
@@ -1023,8 +883,11 @@ impl GuiApp {
         let elapsed = self.log_started_at.elapsed();
         let minutes = elapsed.as_secs() / 60;
         let seconds = elapsed.as_secs() % 60;
-        self.log_lines
-            .push(format!("[{:02}:{:02}] {}", minutes, seconds, line.into()));
+        let line = format!("[{:02}:{:02}] {}", minutes, seconds, line.into());
+        if let Some((_, burn_log)) = &mut self.burn_log_file {
+            burn_log.push(line.clone());
+        }
+        self.log_lines.push(line);
         if self.log_lines.len() > 1500 {
             let overflow = self.log_lines.len() - 1500;
             self.log_lines.drain(0..overflow);
@@ -1063,14 +926,20 @@ impl GuiApp {
         let settings = self.t(Msg::TabSettings);
         let scan = self.t(Msg::Scan);
         let device_info = self.t(Msg::DeviceInfo);
-        ui.horizontal(|ui| {
+        let debug = bilingual(self.lang(), "Debug", "调试");
+        ui.horizontal_wrapped(|ui| {
             selectable_tab(ui, &mut self.tab, Tab::Burn, burn);
+            selectable_tab(ui, &mut self.tab, Tab::Debug, debug);
             selectable_tab(ui, &mut self.tab, Tab::Tools, tools);
             selectable_tab(ui, &mut self.tab, Tab::Settings, settings);
             ui.separator();
             ui.add_enabled_ui(!self.device_scan_in_progress, |ui| {
                 if ui.button(scan).clicked() {
-                    self.start_device_scan(ui.ctx().clone(), true);
+                    if self.transport == TransportKind::Usb {
+                        self.start_device_scan(ui.ctx().clone());
+                    } else {
+                        self.start_serial_scan(ui.ctx().clone());
+                    }
                 }
             });
             ui.add_enabled_ui(!self.busy, |ui| {
@@ -1087,6 +956,25 @@ impl GuiApp {
             self.t(Msg::AppTitle),
             build_info::VERSION_WITH_BUILD
         ));
+        self.ui_device_selection(ui);
+        if self.transport == TransportKind::Uart {
+            self.ui_monitor(ui);
+        }
+        egui::CollapsingHeader::new(self.t(Msg::TabImage))
+            .id_salt("burn_image_section")
+            .default_open(true)
+            .show(ui, |ui| self.ui_image_section(ui));
+        egui::CollapsingHeader::new(self.t(Msg::Partitions))
+            .id_salt("burn_parts_section")
+            .default_open(true)
+            .show(ui, |ui| self.ui_partition_selector(ui));
+        egui::CollapsingHeader::new(self.t(Msg::TabBurn))
+            .id_salt("burn_control_section")
+            .default_open(true)
+            .show(ui, |ui| self.ui_burn_control(ui));
+    }
+
+    fn ui_device_selection(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
         self.ui_transport(ui);
         if self.transport == TransportKind::Usb {
@@ -1114,23 +1002,7 @@ impl GuiApp {
             });
         } else {
             self.ui_serial_selector(ui);
-            self.ui_monitor(ui);
         }
-
-        // Former Image tab, folded in: file/history/header/extract live here
-        // so the whole open → verify → burn flow stays on one page.
-        egui::CollapsingHeader::new(self.t(Msg::TabImage))
-            .id_salt("burn_image_section")
-            .default_open(true)
-            .show(ui, |ui| self.ui_image_section(ui));
-        egui::CollapsingHeader::new(self.t(Msg::Partitions))
-            .id_salt("burn_parts_section")
-            .default_open(true)
-            .show(ui, |ui| self.ui_partition_selector(ui));
-        egui::CollapsingHeader::new(self.t(Msg::TabBurn))
-            .id_salt("burn_control_section")
-            .default_open(true)
-            .show(ui, |ui| self.ui_burn_control(ui));
     }
 
     /// Image file row, history, component extraction and the full header
@@ -1244,19 +1116,18 @@ impl GuiApp {
         ui.add(egui::ProgressBar::new(self.burn_progress).text(self.t(Msg::Overall)));
         ui.add(egui::ProgressBar::new(self.component_progress).text(self.active_component.clone()));
         ui.label(self.burn_status_line());
-        let auto_burn = self.t(Msg::AutoBurn);
-        let adb_scan = self.t(Msg::AdbScan);
         let read_device_log = self.t(Msg::ReadDeviceLog);
         let erase_all = self.t(Msg::EraseAll);
         let force_upgrade = self.t(Msg::ForceUpgrade);
         let media_label = self.t(Msg::Media);
-        let burn = self.t(Msg::TabBurn);
+        let burn = bilingual(self.lang(), "Preview burn plan", "预览烧录计划");
         let stop = self.t(Msg::Stop);
         let mut stop_requested = false;
+        ui.add_enabled_ui(!self.busy, |ui| self.ui_burn_options(ui));
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 if ui.button(burn).clicked() {
-                    self.start_burn();
+                    self.prepare_burn();
                 }
             });
             ui.add_enabled_ui(self.busy && self.cancel_flag.is_some(), |ui| {
@@ -1264,8 +1135,6 @@ impl GuiApp {
                     stop_requested = true;
                 }
             });
-            ui.checkbox(&mut self.config.auto_burn, auto_burn);
-            ui.checkbox(&mut self.config.adb_scan, adb_scan);
             ui.checkbox(&mut self.config.read_device_log, read_device_log);
         });
         ui.horizontal(|ui| {
@@ -1354,9 +1223,11 @@ impl GuiApp {
         }
         if scan_requested {
             let ctx = ui.ctx().clone();
-            self.start_device_scan(ctx, true);
+            self.start_device_scan(ctx);
         }
         if self.transport == TransportKind::Uart {
+            let auto_label = self.t(Msg::AutoEnterUpgrade);
+            ui.checkbox(&mut self.config.serial_auto_enter, auto_label);
             ui.label(
                 egui::RichText::new(self.t(Msg::UartModeHint))
                     .small()
@@ -1370,7 +1241,6 @@ impl GuiApp {
         let disconnect_label = self.t(Msg::DisconnectMonitor);
         let trigger_label = self.t(Msg::EnterUpgradeMode);
         let send_label = self.t(Msg::Send);
-        let auto_label = self.t(Msg::AutoEnterUpgrade);
         let input_hint = self.t(Msg::MonitorInputHint);
         let monitor_active = self.monitor.is_some();
 
@@ -1379,7 +1249,7 @@ impl GuiApp {
         let mut trigger = false;
         let mut send_text: Option<String> = None;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if monitor_active {
                 if ui.button(disconnect_label).clicked() {
                     disconnect = true;
@@ -1390,7 +1260,7 @@ impl GuiApp {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.monitor_input)
                         .hint_text(input_hint)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(200.0),
                 );
                 let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button(send_label).clicked() || enter {
@@ -1400,15 +1270,29 @@ impl GuiApp {
                         send_text = Some(text);
                     }
                 }
-            } else if ui.button(connect_label).clicked() {
+            } else if ui
+                .add_enabled(!self.busy, egui::Button::new(connect_label))
+                .clicked()
+            {
                 connect = true;
             }
-            ui.checkbox(&mut self.config.serial_auto_enter, auto_label);
         });
         ui.label(egui::RichText::new(self.t(Msg::MonitorHint)).small().weak());
 
+        let lang = self.lang();
+        ui.checkbox(
+            &mut self.monitor_enter_on_connect,
+            bilingual(
+                lang,
+                "Enter upgrade on monitor connect",
+                "连接监视器时进入升级模式",
+            ),
+        );
         if connect {
             self.start_monitor();
+            if self.monitor_enter_on_connect {
+                self.monitor_trigger_upgrade();
+            }
         }
         if disconnect {
             self.stop_monitor();
@@ -1431,18 +1315,23 @@ impl GuiApp {
     fn ui_serial_selector(&mut self, ui: &mut egui::Ui) {
         let selected_text = self.selected_serial_port_label();
         let auto_label = self.t(Msg::SerialPortAuto);
+        let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(self.t(Msg::SerialPort));
             egui::ComboBox::from_id_salt("serial_port_select")
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.selected_serial_port, None, auto_label);
+                    changed |= ui
+                        .selectable_value(&mut self.selected_serial_port, None, auto_label)
+                        .clicked();
                     for (idx, port) in self.serial_ports.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut self.selected_serial_port,
-                            Some(idx),
-                            &port.port_name,
-                        );
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.selected_serial_port,
+                                Some(idx),
+                                &port.port_name,
+                            )
+                            .clicked();
                     }
                 });
         });
@@ -1451,7 +1340,7 @@ impl GuiApp {
             .and_then(|idx| self.serial_ports.get(idx))
             .map(|port| port.port_name.clone())
             .unwrap_or_default();
-        if port_name != self.config.serial_port {
+        if changed {
             self.config.serial_port = port_name;
         }
     }
@@ -1474,6 +1363,7 @@ impl GuiApp {
                 .get(idx)
                 .map(|port| port.port_name.clone())
                 .unwrap_or_else(|| self.t(Msg::SerialPortAuto).to_string()),
+            None if !self.config.serial_port.is_empty() => self.config.serial_port.clone(),
             None => self.t(Msg::SerialPortAuto).to_string(),
         }
     }
@@ -1506,10 +1396,15 @@ impl GuiApp {
                     let key = part_key(meta);
                     let is_target = meta.name.starts_with("image.target.");
                     let locked = !is_target;
-                    let mut checked = locked
-                        || self.selected_parts.iter().any(|part| {
+                    let mut checked = if locked {
+                        meta.name == "image.info"
+                            || (meta.name.starts_with("image.updater.")
+                                && !self.burn_form.skips_updater())
+                    } else {
+                        self.selected_parts.iter().any(|part| {
                             part == &key || part == &meta.partition || part == &meta.name
-                        });
+                        })
+                    };
                     ui.add_enabled_ui(!locked, |ui| {
                         if ui.checkbox(&mut checked, "").changed() {
                             if checked {
@@ -1536,6 +1431,8 @@ impl GuiApp {
 
     fn ui_tools(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
+        self.ui_diagnostics(ui);
+        ui.separator();
         ui.heading(self.t(Msg::OfficialTools));
         ui.horizontal(|ui| {
             ui.label("upgcmd");
@@ -1617,19 +1514,7 @@ impl GuiApp {
             }
         });
         ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button(self.t(Msg::EnvCheck)).clicked() {
-                let report = standalone::environment_report(self.config.image_path.as_deref());
-                for line in report.lines() {
-                    self.log(line);
-                }
-            }
-            if ui.button(self.t(Msg::Driver)).clicked() {
-                match standalone::install_driver() {
-                    Ok(()) => self.log(self.t(Msg::StartedDriverInstaller)),
-                    Err(e) => self.log(e),
-                }
-            }
+        ui.horizontal_wrapped(|ui| {
             if ui.button(self.t(Msg::Manual)).clicked() {
                 match official::open_manual(&self.config.aiburn_dir) {
                     Ok(()) => self.log(self.t(Msg::OpenedManual)),
@@ -1637,23 +1522,32 @@ impl GuiApp {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!self.busy, |ui| {
-                if ui.button(self.t(Msg::SdList)).clicked() {
-                    self.start_sd_list();
-                }
+    }
+
+    fn ui_official_confirmation(&mut self, ctx: &egui::Context) {
+        let Some((tool, args)) = &self.official_pending else {
+            return;
+        };
+        let lang = self.lang();
+        let mut confirm = false;
+        let mut open = true;
+        egui::Window::new(bilingual(lang, "Confirm AiBurn command", "确认 AiBurn 命令"))
+            .open(&mut open).show(ctx, |ui| {
+                ui.colored_label(egui::Color32::RED, bilingual(lang, "Check the target. Erase, eFuse and unlock commands can permanently change the device.", "请核对目标。擦除、eFuse 和解锁命令可能永久改变设备。"));
+                ui.label(tool.display().to_string());
+                ui.monospace(args.join(" "));
+                confirm = ui.add_enabled(!self.busy, egui::Button::new(bilingual(lang, "Confirm and run", "确认并运行"))).clicked();
             });
-            ui.label(
-                egui::RichText::new(match self.lang() {
-                    Language::ZhCn => "只读枚举启动卡目标盘；写卡仍需官方 AiBurn（见启动卡设计文档）",
-                    Language::En => {
-                        "Read-only boot-card target probe; writing still needs official AiBurn (see boot-card design doc)"
-                    }
-                })
-                .small()
-                .weak(),
-            );
-        });
+        if confirm {
+            if let Some((tool, args)) = self.official_pending.take() {
+                self.stop_monitor();
+                self.start_task(move || {
+                    official::run_upgcmd(&tool, &args).map(WorkerEvent::ToolOutput)
+                });
+            }
+        } else if !open {
+            self.official_pending = None;
+        }
     }
 
     fn ui_official_args(&mut self, ui: &mut egui::Ui) {
@@ -1874,25 +1768,32 @@ impl GuiApp {
         });
         let verbose_log = self.t(Msg::VerboseLog);
         let block_error_log = self.t(Msg::BlockErrorLog);
-        let auto_burn = self.t(Msg::AutoBurnWhenReady);
-        let adb_scan = self.t(Msg::AdbScan);
         let read_device_log = self.t(Msg::ReadDeviceLog);
         ui.checkbox(&mut self.config.verbose, verbose_log);
         ui.checkbox(&mut self.config.block_error_log, block_error_log);
-        ui.checkbox(&mut self.config.auto_burn, auto_burn);
-        ui.checkbox(&mut self.config.adb_scan, adb_scan);
         ui.checkbox(&mut self.config.read_device_log, read_device_log);
         verbosity::set_verbose(self.config.verbose);
         ui.separator();
         self.ui_burn_stats(ui);
         ui.separator();
         self.ui_update_settings(ui);
+        self.ui_structured(ui);
         ui.horizontal(|ui| {
             if ui.button(self.t(Msg::LoadAiBurnIni)).clicked() {
                 match AppConfig::load_from(&self.settings_path) {
                     Ok(config) => {
                         self.config = config;
+                        self.config.erase_all = false;
+                        self.config.force_upgrade = false;
+                        self.transport = TransportKind::from_config(&self.config.transport);
+                        self.image_summary = None;
+                        self.selected_serial_port = None;
+                        self.stop_monitor();
                         self.selected_parts = self.config.selected_parts.clone();
+                        if let Some(path) = self.config.image_path.clone() {
+                            self.load_image_summary(path, false);
+                        }
+                        self.start_device_scan(ui.ctx().clone());
                         self.log(self.t(Msg::LoadedAiBurnIni));
                     }
                     Err(e) => self.log(e),
@@ -1918,6 +1819,16 @@ impl GuiApp {
             if ui.button(self.t(Msg::Refresh)).clicked() {
                 // Stats are read fresh on every frame; just repaint.
                 ui.ctx().request_repaint();
+            }
+            if ui
+                .button(bilingual(
+                    self.lang(),
+                    "View statistics JSON",
+                    "查看统计 JSON",
+                ))
+                .clicked()
+            {
+                self.structured = Some(burn_stats::load(&self.config.app_dir).to_json());
             }
             if ui.button(self.t(Msg::ClearStats)).clicked() {
                 match burn_stats::clear(&self.config.app_dir) {
@@ -2002,7 +1913,10 @@ impl GuiApp {
                     ui.selectable_value(&mut channel, "stable".to_string(), "stable");
                     ui.selectable_value(&mut channel, "nightly".to_string(), "nightly");
                 });
-            self.config.update_channel = channel;
+            if self.config.update_channel != channel {
+                self.update_url = None;
+                self.config.update_channel = channel;
+            }
             ui.checkbox(&mut self.config.auto_check_update, auto_label);
         });
         ui.horizontal(|ui| {
@@ -2017,7 +1931,7 @@ impl GuiApp {
                     UpdateChannel::Nightly => update::nightly_url(),
                     UpdateChannel::Stable => update::releases_url(),
                 };
-                if let Err(e) = update::open_url(&url) {
+                if let Err(e) = update::open_url(self.update_url.as_deref().unwrap_or(&url)) {
                     self.log(e);
                 }
             }
@@ -2121,6 +2035,19 @@ impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(app_window_title(self.lang())));
         self.poll_worker(ctx);
+        if self.monitor.as_ref().is_some_and(UartMonitor::is_finished) {
+            self.stop_monitor();
+        }
+        if !self.busy && self.last_scan.elapsed() >= Duration::from_secs(5) {
+            if self.transport == TransportKind::Usb {
+                self.start_device_scan(ctx.clone());
+            }
+            self.last_scan = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        self.ui_burn_preview(ctx);
+        self.ui_native_preview(ctx);
+        self.ui_official_confirmation(ctx);
         // Keep the rate/elapsed label ticking while a burn is in flight,
         // even between chunk progress events.
         if self.busy {
@@ -2141,6 +2068,7 @@ impl eframe::App for GuiApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.tab {
                     Tab::Burn => self.ui_burn(ui),
+                    Tab::Debug => self.ui_native(ui),
                     Tab::Tools => self.ui_tools(ui),
                     Tab::Settings => self.ui_settings(ui),
                 });
@@ -2315,28 +2243,12 @@ fn readiness_label(lang: Language, ready: bool) -> &'static str {
     }
 }
 
-fn auto_burn_skipped(lang: Language) -> &'static str {
-    match lang {
-        Language::ZhCn => "已跳过自动烧录：当前没有就绪的 ArtInChip 设备",
-        Language::En => "Auto burn skipped: no ready ArtInChip device",
-    }
-}
-
 fn not_ready_context_label(lang: Language, context: NotReadyContext) -> &'static str {
     match (lang, context) {
         (Language::ZhCn, NotReadyContext::Scan) => "扫描发现未就绪设备",
-        (Language::ZhCn, NotReadyContext::BurnCancelled) => "烧录已取消",
         (Language::ZhCn, NotReadyContext::DeviceInfoCancelled) => "读取设备信息已取消",
         (Language::En, NotReadyContext::Scan) => "Scan found a not-ready device",
-        (Language::En, NotReadyContext::BurnCancelled) => "Burn cancelled",
         (Language::En, NotReadyContext::DeviceInfoCancelled) => "Device info cancelled",
-    }
-}
-
-fn burn_cancelled_no_ready(lang: Language) -> &'static str {
-    match lang {
-        Language::ZhCn => "烧录已取消：检测到 ArtInChip 设备，但当前没有设备就绪",
-        Language::En => "Burn cancelled: detected ArtInChip devices are not ready",
     }
 }
 
