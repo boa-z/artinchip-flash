@@ -12,6 +12,7 @@
 //! PowerShell `Get-Disk` (CSV) with a `wmic` fallback, macOS parses
 //! `diskutil list`. All parsers are pure functions covered by unit tests.
 
+#[cfg(any(windows, target_os = "macos"))]
 use std::process::Command;
 
 #[cfg(any(target_os = "linux", test))]

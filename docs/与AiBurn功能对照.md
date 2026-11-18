@@ -7,6 +7,8 @@
 
 原生调试页复用 CLI 的 USB/UART 服务。D213 支持经 HWINFO 校验后选择 U-Boot 阶段分区升级。全部入口和验证状态见 [GUI / CLI 对照](gui-cli-parity.md)。
 
+存储介质和分区表读取走原生 UPG。几何查询为实验性功能，擦除计划只做离线校验。全片擦除、eFuse 和解锁仍属于明确可选的 Compatibility 后端。详见 [存储验证](storage-validation.md)。
+
 | 官方功能 | 本工具 | 说明 |
 |---|---|---|
 | USB 在线烧录（updater→重连→FULL_DISK→image.info→目标组件→结束→复位） | CLI `burn` / GUI 烧录页 | 同 AiBurn 分阶段流程，CRC 校验，断线重连等待 |

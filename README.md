@@ -228,6 +228,10 @@ See the [22-command GUI parity matrix](docs/gui-cli-parity.md) for entry points,
 
 The burn action and progress stay visible while you scroll. **Start burn · Review plan** opens the confirmation. Settings can follow the system theme or select light or dark, and the bottom log pane can be resized.
 
+Normal burning, inspection, UART and memory debugging use the native Rust backend. Full-chip erase, eFuse and other vendor-specific actions use the optional Compatibility backend. Storage media and partition queries use native UPG. Geometry probing and force upgrade are experimental. The erase calculator is offline. See [storage validation](docs/storage-validation.md).
+
+ADB upgrade entry can use the executable selected in Settings or Android Platform Tools on `PATH`. Use the project [中文使用指南](docs/使用指南.md) for the supported workflow.
+
 Implemented GUI features:
 
 - USB discovery and device info for VID `0x33C3`, PID `0x6677`, with physical port pinning for burning.

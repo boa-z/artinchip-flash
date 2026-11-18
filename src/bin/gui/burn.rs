@@ -1,33 +1,7 @@
 use super::*;
-use artinchip_flash::device::{self, BurnOptions, BurnPlan, UpgDevice};
+use artinchip_flash::device::{self, BurnOptions, BurnPlan};
 use artinchip_flash::protocol::commands::FwcMeta;
-use artinchip_flash::transport::UpgTransport;
-
-#[derive(Clone, Debug)]
-pub(super) enum Target {
-    Usb(DeviceSelector),
-    Uart(UartSpec),
-}
-
-impl Target {
-    pub(super) fn open(&self) -> Result<UpgDevice<Box<dyn UpgTransport>>, String> {
-        match self {
-            Self::Usb(selector) => Ok(AicDevice::open_selector(selector.clone())?.into_boxed()),
-            Self::Uart(spec) => Ok(services::open_uart(spec)?.into_boxed()),
-        }
-    }
-
-    pub(super) fn label(&self) -> String {
-        match self {
-            Self::Usb(DeviceSelector::PhysicalPort(bus, path)) => format!("USB {bus}:{path}"),
-            Self::Usb(selector) => format!("USB {selector:?}"),
-            Self::Uart(spec) => format!(
-                "UART {} @ {}, speed={:?}, auto-enter={}",
-                spec.port, spec.baud, spec.speed, spec.auto_enter
-            ),
-        }
-    }
-}
+pub(super) use artinchip_flash::services::DeviceTarget as Target;
 
 pub(super) fn usb_selector(device: &DeviceInfo) -> Result<DeviceSelector, String> {
     if device.port_path.is_empty() {

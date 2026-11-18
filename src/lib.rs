@@ -1,3 +1,4 @@
+pub mod adb;
 pub mod app_config;
 pub mod build_info;
 pub mod burn_stats;
@@ -10,6 +11,7 @@ pub mod protocol;
 pub mod sdcard;
 pub mod services;
 pub mod standalone;
+pub mod storage;
 pub mod transport;
 pub mod uart;
 pub mod update;

@@ -451,10 +451,67 @@ impl<T: UpgTransport> UpgDevice<T> {
     /// entries). The legacy [`UpgDevice::get_storage_media`] string form
     /// stays for existing callers.
     pub fn list_storage_media(&mut self) -> Result<Vec<StorageMedia>, String> {
-        // One entry is 68 B; ask for a small batch (device answers however
-        // many it detected, `medias[5]` at most).
-        let resp = self.cmd_hdr_resp(CMD_GET_STORAGE_MEDIA, 5 * STORAGE_MEDIA_SIZE)?;
-        Ok(StorageMedia::parse_list(&resp.payload))
+        let bytes =
+            self.read_storage_response(CMD_GET_STORAGE_MEDIA, &[], 5 * STORAGE_MEDIA_SIZE)?;
+        if !bytes.len().is_multiple_of(STORAGE_MEDIA_SIZE) {
+            return Err(format!(
+                "Invalid storage list length: {} bytes",
+                bytes.len()
+            ));
+        }
+        let media = StorageMedia::parse_list(&bytes);
+        if media.iter().any(|entry| entry.media_type.is_empty()) {
+            return Err("Storage list contains an invalid media type".into());
+        }
+        Ok(media)
+    }
+
+    fn read_storage_response(
+        &mut self,
+        cmd: u8,
+        request: &[u8],
+        max: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.send_hdr(cmd, request.len() as u32)?;
+        if !request.is_empty() {
+            self.transport.write_txn(request, CswPolicy::Required)?;
+        }
+        let header = self
+            .transport
+            .read_txn(RESP_MIN_HDR_LEN as u32, CswPolicy::Required)?;
+        let declared = self.parse_resp_header(cmd, &header)?.data_length_val();
+        if declared as usize > max {
+            return Err(format!(
+                "Storage command {cmd:#04x} returned {declared} bytes, maximum {max}"
+            ));
+        }
+        if declared == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = self.transport.read_txn(declared, CswPolicy::Required)?;
+        if bytes.len() != declared as usize {
+            return Err(format!(
+                "Storage command {cmd:#04x} returned {} bytes, expected {declared}",
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub fn read_partition_table(&mut self, media: &StorageMedia) -> Result<String, String> {
+        if !matches!(media.media_type.as_str(), "mmc" | "spi-nor" | "spi-nand") {
+            return Err("Partition table query requires mmc, spi-nor or spi-nand".into());
+        }
+        let bytes = self.read_storage_response(CMD_GET_PARTITION_TABLE, &media.to_bytes(), 128)?;
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        if end == 0 {
+            return Err("Bootloader reported an empty partition table".into());
+        }
+        String::from_utf8(bytes[..end].to_vec())
+            .map_err(|error| format!("Invalid partition table text: {error}"))
     }
 
     /// `WRITE` (0x02): write `data` to device memory at `addr`.
@@ -588,13 +645,13 @@ impl<T: UpgTransport> UpgDevice<T> {
         &mut self,
         media: &StorageMedia,
     ) -> Result<StorageGeometry, String> {
-        let resp = self.cmd_hdr_data_resp(
+        let bytes = self.read_storage_response(
             CMD_GET_STORAGE_GEOME,
             &media.to_bytes(),
             STORAGE_GEOMETRY_SIZE,
         )?;
-        StorageGeometry::from_bytes(&resp.payload)
-            .ok_or_else(|| format!("Geometry response too short: {} bytes", resp.payload.len()))
+        StorageGeometry::from_bytes(&bytes)
+            .ok_or_else(|| format!("Geometry response too short: {} bytes", bytes.len()))
     }
 
     /// `ERASE_STORAGE` (0x1B): synchronous erase described by `args`
@@ -1458,7 +1515,33 @@ mod tests {
             }
             self.reads += 1;
             if read_len as usize == 16 {
-                return Ok(Self::ok_resp_header());
+                let mut header = Self::ok_resp_header();
+                let command = self
+                    .payloads
+                    .iter()
+                    .rev()
+                    .find(|payload| payload.starts_with(b"UPGC"))
+                    .map(|payload| payload[6]);
+                let size = match command {
+                    Some(CMD_GET_STORAGE_MEDIA) => STORAGE_MEDIA_SIZE as u32,
+                    Some(CMD_GET_STORAGE_GEOME) => STORAGE_GEOMETRY_SIZE as u32,
+                    Some(CMD_GET_PARTITION_TABLE) => 128,
+                    _ => 0,
+                };
+                header[8..12].copy_from_slice(&size.to_le_bytes());
+                return Ok(header);
+            }
+            if read_len == STORAGE_MEDIA_SIZE as u32 {
+                return Ok(StorageMedia::new("spi-nand", 0).to_bytes());
+            }
+            if read_len == 128
+                && self.payloads.iter().any(|payload| {
+                    payload.starts_with(b"UPGC") && payload.get(6) == Some(&CMD_GET_PARTITION_TABLE)
+                })
+            {
+                let mut data = vec![0; 128];
+                data[..9].copy_from_slice(b"128k(env)");
+                return Ok(data);
             }
             if read_len == 104 {
                 let mut hwinfo = vec![0; 104];
@@ -1819,12 +1902,9 @@ mod tests {
     #[test]
     fn list_storage_media_parses_68_byte_chunks() {
         let mut dev = mock_device();
-        // Mock zero-fills the 5*68-byte read: 5 empty entries (chunking
-        // math: 340/68 = 5, no partial tail).
-        assert_eq!(
-            dev.list_storage_media().unwrap(),
-            vec![StorageMedia::new("", 0); 5]
-        );
+        let nand = StorageMedia::new("spi-nand", 0);
+        assert_eq!(dev.list_storage_media().unwrap(), vec![nand.clone()]);
+        assert_eq!(dev.read_partition_table(&nand).unwrap(), "128k(env)");
     }
 
     /// Fake transport backed by real RAM: applies WRITE payloads to a map

@@ -50,3 +50,47 @@ pub(super) fn primary(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Re
     .corner_radius(egui::CornerRadius::same(8));
     ui.add_enabled(enabled, button)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_fits_narrow_high_dpi_window_in_both_themes() {
+        let ctx = egui::Context::default();
+        let has_cjk = super::super::load_cjk_font().is_some();
+        if has_cjk {
+            super::super::install_cjk_font(&ctx);
+        }
+        for (preference, theme, label) in [
+            ("light", egui::Theme::Light, "Start burn · Review plan"),
+            ("dark", egui::Theme::Dark, "开始烧录 · 核对计划"),
+        ] {
+            install(&ctx, preference);
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 420.0));
+            let mut input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(2.0);
+            let mut output = ctx.run_ui(input, |ui| {
+                let button = primary(ui, true, label);
+                assert!(rect.contains_rect(button.rect));
+                assert!(button.rect.width() >= 180.0);
+                assert!(button.rect.height() >= 48.0);
+                assert_eq!(ui.ctx().theme(), theme);
+                assert_eq!(ui.ctx().pixels_per_point(), 2.0);
+                if has_cjk {
+                    assert!(ui.ctx().fonts_mut(
+                        |fonts| fonts.has_glyphs(&egui::FontId::proportional(15.0), label)
+                    ));
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
+}

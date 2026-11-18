@@ -63,7 +63,8 @@ impl GuiApp {
                 }
                 if ui.button(text("Request ADB upgrade mode", "通过 ADB 请求进入升级模式")).clicked() {
                     let directory = self.config.aiburn_dir.clone();
-                    self.start_task(move || official::run_adb_enter_upgrade(&directory).map(WorkerEvent::ToolOutput));
+                    let executable = self.config.adb_executable.clone();
+                    self.start_task(move || artinchip_flash::adb::enter_upgrade(executable.as_deref(), &directory).map(WorkerEvent::ToolOutput));
                 }
             });
         });
@@ -71,6 +72,8 @@ impl GuiApp {
             "Physical disk enumeration is read-only.",
             "物理磁盘枚举为只读操作。",
         ));
+        self.ui_device_selection(ui);
+        self.ui_storage_tools(ui);
         self.ui_structured(ui);
     }
 

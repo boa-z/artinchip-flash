@@ -32,6 +32,8 @@ mod burn;
 mod diagnostics;
 #[path = "gui/native.rs"]
 mod native;
+#[path = "gui/storage_tools.rs"]
+mod storage_tools;
 #[path = "gui/theme.rs"]
 mod theme;
 use burn::{bilingual, usb_selector};
@@ -72,6 +74,7 @@ enum WorkerEvent {
     BurnPreview(Box<burn::PreparedBurn>),
     NativePreview(Box<native::Pending>),
     NativeResult(String),
+    ImageLoaded(Box<ImageSummary>, bool),
     Structured(serde_json::Value),
     ToolOutput(String),
     Error(String),
@@ -118,6 +121,7 @@ struct GuiApp {
     burn_log_file: Option<(PathBuf, Vec<String>)>,
     verbose_rx: Receiver<String>,
     native_form: native::NativeForm,
+    storage_form: storage_tools::StorageForm,
     native_result: Option<String>,
     official_pending: Option<(PathBuf, Vec<String>)>,
     update_url: Option<String>,
@@ -184,6 +188,7 @@ impl GuiApp {
             burn_log_file: None,
             verbose_rx,
             native_form: native::NativeForm::default(),
+            storage_form: storage_tools::StorageForm::default(),
             native_result: None,
             official_pending: None,
             update_url: None,
@@ -402,23 +407,32 @@ impl GuiApp {
     }
 
     fn load_image_summary(&mut self, path: PathBuf, update_history: bool) {
-        match services::load_image_summary(&path) {
-            Ok(summary) => {
-                self.config.image_path = Some(path.clone());
-                self.official_args.image = Some(path.clone());
-                self.image_summary = Some(summary);
-                self.sync_selected_parts_from_image();
-                self.log(format!(
-                    "{} {}",
-                    self.t(Msg::ParseImageHeaderFrom),
-                    path.display()
-                ));
-                if update_history {
-                    let _ = append_image_history(&self.config.app_dir, &path);
-                    self.image_history = load_image_history(&self.config.app_dir);
-                }
-            }
-            Err(e) => self.log(format!("{}: {}", self.t(Msg::ImageParseFailed), e)),
+        let error_label = self.t(Msg::ImageParseFailed);
+        self.start_task(move || {
+            let mut summary = services::load_image_summary(&path)
+                .map_err(|error| format!("{error_label}: {error}"))?;
+            summary.path = Some(path);
+            Ok(WorkerEvent::ImageLoaded(Box::new(summary), update_history))
+        });
+    }
+
+    fn apply_image_summary(&mut self, summary: ImageSummary, update_history: bool) {
+        let Some(path) = summary.path.clone() else {
+            return;
+        };
+        self.config.image_path = Some(path.clone());
+        self.official_args.image = Some(path.clone());
+        self.image_summary = Some(summary);
+        self.burn_preview = None;
+        self.sync_selected_parts_from_image();
+        self.log(format!(
+            "{} {}",
+            self.t(Msg::ParseImageHeaderFrom),
+            path.display()
+        ));
+        if update_history {
+            let _ = append_image_history(&self.config.app_dir, &path);
+            self.image_history = load_image_history(&self.config.app_dir);
         }
     }
 
@@ -727,6 +741,9 @@ impl GuiApp {
                     WorkerEvent::Structured(value) => self.structured = Some(value),
                     WorkerEvent::NativePreview(task) => self.native_form.pending = Some(task),
                     WorkerEvent::NativeResult(result) => self.native_result = Some(result),
+                    WorkerEvent::ImageLoaded(summary, history) => {
+                        self.apply_image_summary(*summary, history)
+                    }
                     WorkerEvent::ToolOutput(text) => {
                         for line in text.lines() {
                             self.log(line);
@@ -1063,21 +1080,21 @@ impl GuiApp {
                     self.load_image(path);
                 }
             }
-            ui.add_enabled_ui(self.config.image_path.is_some(), |ui| {
+            ui.add_enabled_ui(self.config.image_path.is_some() && !self.busy, |ui| {
                 if ui.button(self.t(Msg::ExtractComponents)).clicked() {
                     if let Some(image) = self.config.image_path.clone() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            match parser::extract_components(&image, &dir) {
-                                Ok(files) => self.log(format!(
-                                    "{}: {} ({})",
-                                    self.t(Msg::ExtractedComponentsTo),
+                            let success = self.t(Msg::ExtractedComponentsTo);
+                            let failure = self.t(Msg::ExtractFailed);
+                            self.start_task(move || {
+                                let files = parser::extract_components(&image, &dir)
+                                    .map_err(|error| format!("{failure}: {error}"))?;
+                                Ok(WorkerEvent::ToolOutput(format!(
+                                    "{success}: {} ({})",
                                     dir.display(),
                                     files.len()
-                                )),
-                                Err(e) => {
-                                    self.log(format!("{}: {}", self.t(Msg::ExtractFailed), e))
-                                }
-                            }
+                                )))
+                            });
                         }
                     }
                 }
@@ -1795,6 +1812,26 @@ impl GuiApp {
         verbosity::set_verbose(self.config.verbose);
         ui.separator();
         self.ui_burn_stats(ui);
+        let lang = self.lang();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bilingual(lang, "ADB executable", "ADB 可执行文件"));
+            if ui.button(self.t(Msg::Browse)).clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    self.config.adb_executable = Some(path);
+                }
+            }
+            if let Some(path) = &self.config.adb_executable {
+                ui.label(path.display().to_string());
+                if ui
+                    .button(bilingual(lang, "Use PATH", "使用 PATH"))
+                    .clicked()
+                {
+                    self.config.adb_executable = None;
+                }
+            } else {
+                ui.monospace("PATH");
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             let lang = self.lang();
             ui.label(bilingual(lang, "Appearance", "外观"));
