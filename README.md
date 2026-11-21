@@ -6,7 +6,13 @@ tunnelling the same UPG protocol), reverse-engineered from the Luban-Lite SDK.
 
 ## Build
 
-Prerequisites: [Rust] 1.70+.
+The repository pins Rust 1.98.1 in `rust-toolchain.toml` for local builds and all three GitHub Actions runners. Use `cargo build --locked --release --bins` with the checked-in `Cargo.lock`. The GUI uses eframe/egui 0.37 and rfd 0.18. OpenGL via Glow is the only enabled renderer. Linux uses the desktop file portal and supports both X11 and Wayland. Install a CJK font such as `fonts-noto-cjk` if the OS font set lacks Simplified Chinese.
+
+## Rust SDK
+
+Use the `artinchip-flash` crate at `crates/artinchip-flash` for firmware parsing, validation, upgrade plans, flashing and device queries. Disable default features for a software-only integration, or enable `usb` and `uart` individually. See the [SDK guide](docs/sdk.md), [architecture](docs/architecture.md) and [development checks](docs/development.md).
+
+Install [rustup] to use the pinned toolchain.
 
 Platform notes:
 
@@ -19,7 +25,7 @@ Platform notes:
   Homebrew. No kernel driver install is normally required.
 
 ```sh
-cargo build --release
+cargo build --locked --release
 ```
 
 The CLI binary is placed at `target/release/artinchip-flash`.
@@ -27,12 +33,12 @@ The CLI binary is placed at `target/release/artinchip-flash`.
 To build the GUI:
 
 ```sh
-cargo build --release --bin artinchip-flash-gui
+cargo build --locked --release --bin artinchip-flash-gui
 ```
 
 The GUI binary is placed at `target/release/artinchip-flash-gui`.
 
-[Rust]: https://rustup.rs
+[rustup]: https://rustup.rs
 
 ## Installers
 
@@ -81,12 +87,7 @@ also `ARTINCHIP_FLASH_VERBOSE=1`), `--json` (machine-readable `scan`,
 `usb-list`, `serial-list`, `stats`, `sd-list`, `update`; `update` exits `10` when newer;
 `burn` progress events carry `elapsed_secs`/`rate_bps`).
 
-`burn` shows live rate + elapsed on both CLI and GUI, and `Ctrl+C` (CLI)
-or the Stop button (GUI) cancels at the next chunk boundary, leaving the
-device in upgrade mode so you can retry (CLI exit code `130`).
-`burn --force-upgrade` selects experimental `BURN_IMG_FORCE` mode without
-post-burn reset; `burn --erase-all` runs official `upgcmd flasherase`
-before the native burn (native erase is not reverse-engineered).
+`burn` shows live rate and elapsed time on both CLI and GUI. `Ctrl+C` (CLI) or Stop (GUI) requests cancellation at a transfer boundary (CLI exit code `130`). `burn --force-upgrade` selects experimental `BURN_IMG_FORCE` mode without a post-burn reset. `burn --erase-all` requires every target component to be selected, an explicit `--device` or `--uart PORT`, and the expected media reported by the board. It runs installed `upgcmd flasherase` before reopening the pinned target for the native burn.
 
 ## OS-only partition updates
 
@@ -222,9 +223,31 @@ official package.
 cargo run --bin artinchip-flash-gui
 ```
 
+See the [22-command GUI parity matrix](docs/gui-cli-parity.md) for entry points, options, and verification status. For a D213 already in U-Boot upgrade mode, use **Device → Details → Device info**, then select `ubiroot:rootfs` under **Partitions → Configure**. Under **Advanced options**, choose **Partition upgrade** and **U-Boot (stage 1): skip RAM updater**. Use `burn --plan --json --partition ubiroot:rootfs --no-updater` with the image to verify mode `0x01` offline.
+
+Scanning selects a sole ArtInChip USB device automatically and remembers a manually selected physical port across rescans. **Start burn** validates the image and probes the device's boot stage before writing. The action and progress stay visible while you scroll. Use **Show logs** to open the resizable log pane. Settings can follow the system theme or select light or dark.
+
+**Tools → Offline burn plan** shows the plan for the current image and burn options and supports JSON export.
+
+![Burn tab showing a validated synthetic D213 image with no device attached](docs/screenshots/burn-simple.png)
+
+<details>
+<summary>Native debug and storage tools</summary>
+
+![Debug tab showing native memory and register operations](docs/screenshots/debug.png)
+
+![Tools tab showing read-only storage inspection and offline erase planning](docs/screenshots/storage.png)
+
+</details>
+
+Normal burning, inspection, UART and memory debugging use the native Rust backend. Full-chip erase, eFuse and other vendor-specific actions use the optional Compatibility backend. Storage media and partition queries use native UPG. Geometry probing and force upgrade are experimental. The erase calculator is offline. See [storage validation](docs/storage-validation.md).
+
+ADB upgrade entry can use the executable selected in Settings or Android Platform Tools on `PATH`. Use the project [中文使用指南](docs/使用指南.md) for the supported workflow.
+
 Implemented GUI features:
 
-- USB device scan and device info display for VID `0x33C3`, PID `0x6677`.
+- USB discovery and device info for VID `0x33C3`, PID `0x6677`, with physical port pinning for burning.
+- Native USB/UART debug operations and structured diagnostic JSON export.
 - Transport selector (USB or UART) with serial port list/refresh, initial
   baudrate and optional max baudrate negotiation.
 - UART interactive monitor: stream device console output, send commands,
@@ -293,6 +316,13 @@ No kernel driver is normally required. If the device opens in the GUI but a
 transaction times out immediately, reconnect the board and close other USB
 debugging tools before retrying.
 
+`scan --json` keeps three states separate: `enumerated` (libusb can see the
+device), `ioreg_ready` (macOS IOKit configuration/interface view), and
+`protocol_ready` (only set after a real interface claim and UPG query). IOKit
+state is diagnostic only and never blocks a libusb open attempt. If the open
+fails, the error includes the raw rusb/libusb code plus configuration and
+active-descriptor diagnostics.
+
 ### Examples
 
 ```sh
@@ -328,13 +358,12 @@ Device reset.
 
 ## Protocol
 
-The USB protocol is fully documented in the Luban-Lite SDK
-(`application/baremetal/bootloader/include/`) under Apache 2.0:
+The wire formats follow the public Luban-Lite UPG headers and bootloader sources, supplemented by observed tool output for compatibility. The firmware layout also follows the SDK's image generator. See [reference licenses](docs/licensing.md).
 
 | Layer | File | Notes |
 |-------|------|-------|
-| Transport (USB) | `data_trans_layer.h` | CBW (USBC, 31 B) / CSW (USBS, 13 B), EP 0x02/0x81 |
-| Transport (UART) | `uart_proto_layer.c` | `SOH`/`STX` framing, CRC16-CCITT, ACK/NAK, `DC1_SEND`/`DC2_RECV` |
+| Transport (USB) | `trans_rw_data.c`, `usbupg.h` | CBW (USBC, 31 B) / CSW (USBS, 13 B), EP 0x02/0x81 |
+| Transport (UART) | `upg_uart.c` | `SOH`/`STX` framing, CRC16-CCITT, ACK/NAK, `DC1_SEND`/`DC2_RECV` |
 | Application | `aicupg.h` | cmd_header (UPGC, 16 B), resp_header (UPGR, 16 B) |
 | Commands | `basic_cmd.c`, `fwc_cmd.c` | GET_HWINFO, SET_FWC_META, SEND_FWC_DATA, SET_UART_ARGS, ... |
 | Image | `mk_image.py` | 2048 B header (AIC.FW), 512 B META entries |
@@ -345,3 +374,7 @@ The USB protocol is fully documented in the Luban-Lite SDK
 - UART: 8N1, device sends `CAN` on init, host polls `SIG_C` and waits for `ACK`;
   each logical buffer (CBW, payload, data, CSW) switches direction first
   (`DC1_SEND` to send, `DC2_RECV` to receive)
+
+## License
+
+Project code and assets are licensed under the [Apache License 2.0](LICENSE). See [licensing](docs/licensing.md) for protocol references and third-party terms.

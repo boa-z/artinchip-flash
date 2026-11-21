@@ -81,7 +81,8 @@ impl AicCsw {
         self.signature() == AIC_USB_SIGN_USBS && self.status_val() == 0
     }
 
-    pub(crate) fn matches_padded_ack(&self, response: &[u8]) -> bool {
+    /// Recognize an identical successful CSW echoed into a 16-byte response slot.
+    pub fn matches_padded_ack(&self, response: &[u8]) -> bool {
         self.is_ok()
             && self.data_residue_val() == 0
             && response.strip_suffix(&[0; 3]) == Some(self.bytes.as_slice())
@@ -303,12 +304,15 @@ mod tests {
     #[test]
     fn builds_official_compatible_cbw_command_length() {
         let write = AicCbw::new_write(0xc8, 16);
-        assert_eq!(write.to_bytes()[14], 1);
-        assert_eq!(write.to_bytes()[15], TRANS_LAYER_CMD_WRITE);
+        assert_eq!(
+            write.to_bytes(),
+            b"USBC\xc8\0\0\0\x10\0\0\0\0\0\x01\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+        );
 
         let read = AicCbw::new_read(0xc9, 16);
-        assert_eq!(read.to_bytes()[12], 0x80);
-        assert_eq!(read.to_bytes()[14], 1);
-        assert_eq!(read.to_bytes()[15], TRANS_LAYER_CMD_READ);
+        assert_eq!(
+            read.to_bytes(),
+            b"USBC\xc9\0\0\0\x10\0\0\0\x80\0\x01\x02\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+        );
     }
 }

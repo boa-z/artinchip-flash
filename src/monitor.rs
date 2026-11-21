@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serialport::{DataBits, Parity, StopBits};
 
-use super::UartDevice;
+use crate::uart::UartDevice;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const BOOT_KEYWORD_MARKER: u8 = 0x16;

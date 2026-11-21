@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::protocol::commands::{FwcMeta, FWC_META_SIZE};
@@ -181,70 +182,113 @@ impl ImageSummary {
     }
 }
 
+/// Parse the container header and META table, and return bytes starting at the payload offset.
 pub fn parse_image(data: &[u8]) -> Result<(FwHeader, Vec<FwcMeta>, &[u8]), String> {
-    let (header, metas, payload_offset) = parse_header_and_metas(data)?;
-    if data.len() < payload_offset {
-        return Err(format!(
-            "File too short for image payload: need {} bytes, have {}",
-            payload_offset,
-            data.len()
-        ));
-    }
-    Ok((header, metas, &data[payload_offset..]))
+    let header = parse_header(data)?;
+    let (meta_range, payload_range) = image_layout(&header, data.len())?;
+    let metas = parse_metas(&data[meta_range])?;
+    Ok((header, metas, &data[payload_range.start..]))
 }
 
-fn parse_header_and_metas(data: &[u8]) -> Result<(FwHeader, Vec<FwcMeta>, usize), String> {
-    if data.len() < FW_HEADER_SIZE {
-        return Err("File too small to contain image header".to_string());
-    }
-
-    let header = FwHeader::from_bytes(&data[..FW_HEADER_SIZE])
-        .ok_or_else(|| "Failed to parse firmware header".to_string())?;
-
+fn parse_header(bytes: &[u8]) -> Result<FwHeader, String> {
+    let header = FwHeader::from_bytes(bytes)
+        .ok_or_else(|| "File too small to contain image header".to_string())?;
     if header.magic_str() != "AIC.FW" {
         return Err(format!(
             "Invalid image magic: '{}' (expected 'AIC.FW')",
             header.magic_str()
         ));
     }
+    Ok(header)
+}
 
+fn image_layout(
+    header: &FwHeader,
+    total_size: usize,
+) -> Result<(Range<usize>, Range<usize>), String> {
     let meta_offset = header.meta_offset_val() as usize;
     let meta_size = header.meta_size_val() as usize;
-    let meta_count = if meta_size > 0 {
-        meta_size / FWC_META_SIZE
-    } else {
-        0
-    };
-    let file_offset = header.file_offset_val() as usize;
-
-    if meta_offset == 0 || meta_count == 0 {
-        return Err("No META entries in image header".to_string());
+    if meta_offset == 0 || meta_size == 0 {
+        return Err("No META entries in image header".into());
     }
-
-    let meta_end = meta_offset + meta_count * FWC_META_SIZE;
-    if data.len() < meta_end {
+    if meta_offset < FW_HEADER_SIZE || !meta_size.is_multiple_of(FWC_META_SIZE) {
+        return Err("Invalid META table offset or size".into());
+    }
+    let meta_end = meta_offset
+        .checked_add(meta_size)
+        .ok_or("META offset/size overflow")?;
+    if meta_end > total_size {
         return Err(format!(
-            "File too short for META entries: need {} bytes, have {}",
-            meta_end,
-            data.len()
+            "File too short for META entries: need {meta_end} bytes, have {total_size}"
         ));
     }
-
-    let mut metas = Vec::with_capacity(meta_count);
-    for i in 0..meta_count {
-        let entry_offset = meta_offset + i * FWC_META_SIZE;
-        let entry_bytes = &data[entry_offset..entry_offset + FWC_META_SIZE];
-        let meta = FwcMeta::from_bytes(entry_bytes)
-            .ok_or_else(|| format!("Failed to parse META entry {}", i))?;
-        metas.push(meta);
-    }
-
-    let payload_offset = if file_offset > 0 {
-        file_offset
-    } else {
-        meta_end
+    let payload_start = match header.file_offset_val() {
+        0 => meta_end,
+        offset => offset as usize,
     };
-    Ok((header, metas, payload_offset))
+    let payload_end = match header.file_size_val() {
+        0 => total_size,
+        size => payload_start
+            .checked_add(size as usize)
+            .ok_or("Image payload offset/size overflow")?,
+    };
+    if payload_start < meta_end || payload_start > payload_end || payload_end > total_size {
+        return Err("Image payload overlaps META entries or is out of bounds".into());
+    }
+    Ok((meta_offset..meta_end, payload_start..payload_end))
+}
+
+fn parse_metas(bytes: &[u8]) -> Result<Vec<FwcMeta>, String> {
+    bytes
+        .as_chunks::<FWC_META_SIZE>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            FwcMeta::from_bytes(entry)
+                .filter(|meta| meta.magic_str() == "META")
+                .ok_or_else(|| format!("Invalid META entry {index}"))
+        })
+        .collect()
+}
+
+pub(super) fn validate_component_layout(
+    header: &FwHeader,
+    metas: &[FwcMeta],
+    total_size: usize,
+) -> Result<(), String> {
+    let (_, payload) = image_layout(header, total_size)?;
+    let mut ranges = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let start = meta.offset_val() as usize;
+        let size = meta.size_val() as usize;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| format!("{}: component offset/size overflow", meta.name_str()))?;
+        if meta.name_str() == "image.info" && start == 0 && end == FW_HEADER_SIZE {
+            continue;
+        }
+        if size == 0 || start < payload.start || end > payload.end {
+            return Err(format!(
+                "{}: component range is outside the image payload",
+                meta.name_str()
+            ));
+        }
+        ranges.push((start, end, meta.name_str()));
+    }
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        let [first, second] = pair else {
+            unreachable!()
+        };
+        if first.1 > second.0 {
+            return Err(format!(
+                "{} and {}: overlapping component ranges",
+                first.2, second.2
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn read_image(path: &Path) -> Result<(Vec<u8>, FwHeader, Vec<FwcMeta>, ImageSummary), String> {
@@ -257,12 +301,14 @@ pub fn read_image(path: &Path) -> Result<(Vec<u8>, FwHeader, Vec<FwcMeta>, Image
 pub fn read_image_summary(path: &Path) -> Result<ImageSummary, String> {
     let mut file =
         File::open(path).map_err(|e| format!("Error reading '{}': {}", path.display(), e))?;
-    let total_size = file
-        .metadata()
-        .map_err(|e| format!("Error reading metadata for '{}': {}", path.display(), e))?
-        .len() as usize;
+    let total_size = usize::try_from(
+        file.metadata()
+            .map_err(|e| format!("Error reading metadata for '{}': {}", path.display(), e))?
+            .len(),
+    )
+    .map_err(|_| "Image is too large for this platform")?;
 
-    let mut header_bytes = vec![0u8; FW_HEADER_SIZE];
+    let mut header_bytes = [0; FW_HEADER_SIZE];
     file.read_exact(&mut header_bytes).map_err(|e| {
         format!(
             "Error reading image header from '{}': {}",
@@ -270,32 +316,10 @@ pub fn read_image_summary(path: &Path) -> Result<ImageSummary, String> {
             e
         )
     })?;
-    let header = FwHeader::from_bytes(&header_bytes)
-        .ok_or_else(|| "Failed to parse firmware header".to_string())?;
-    if header.magic_str() != "AIC.FW" {
-        return Err(format!(
-            "Invalid image magic: '{}' (expected 'AIC.FW')",
-            header.magic_str()
-        ));
-    }
-
-    let meta_offset = header.meta_offset_val() as usize;
-    let meta_size = header.meta_size_val() as usize;
-    if meta_offset == 0 || meta_size == 0 {
-        return Err("No META entries in image header".to_string());
-    }
-    let meta_end = meta_offset
-        .checked_add(meta_size)
-        .ok_or_else(|| "META offset/size overflow".to_string())?;
-    if total_size < meta_end {
-        return Err(format!(
-            "File too short for META entries: need {} bytes, have {}",
-            meta_end, total_size
-        ));
-    }
-
-    let mut meta_bytes = vec![0u8; meta_size];
-    file.seek(SeekFrom::Start(meta_offset as u64))
+    let header = parse_header(&header_bytes)?;
+    let (meta_range, _) = image_layout(&header, total_size)?;
+    let mut meta_bytes = vec![0; meta_range.len()];
+    file.seek(SeekFrom::Start(meta_range.start as u64))
         .map_err(|e| format!("Error seeking META entries in '{}': {}", path.display(), e))?;
     file.read_exact(&mut meta_bytes).map_err(|e| {
         format!(
@@ -304,16 +328,8 @@ pub fn read_image_summary(path: &Path) -> Result<ImageSummary, String> {
             e
         )
     })?;
-
-    let meta_count = meta_size / FWC_META_SIZE;
-    let mut metas = Vec::with_capacity(meta_count);
-    for i in 0..meta_count {
-        let entry_offset = i * FWC_META_SIZE;
-        let entry_bytes = &meta_bytes[entry_offset..entry_offset + FWC_META_SIZE];
-        let meta = FwcMeta::from_bytes(entry_bytes)
-            .ok_or_else(|| format!("Failed to parse META entry {}", i))?;
-        metas.push(meta);
-    }
+    let metas = parse_metas(&meta_bytes)?;
+    validate_component_layout(&header, &metas, total_size)?;
 
     Ok(ImageSummary::from_parts(
         Some(path.to_path_buf()),

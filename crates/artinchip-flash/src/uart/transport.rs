@@ -661,7 +661,29 @@ impl UpgTransport for UartTransport {
     }
 }
 
-impl UpgDevice<UartTransport> {
+/// A UPG device bound to a serial port.
+pub struct UartDevice(UpgDevice<UartTransport>);
+
+impl std::ops::Deref for UartDevice {
+    type Target = UpgDevice<UartTransport>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for UartDevice {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl UartDevice {
+    /// Erase the transport type while retaining the open serial session.
+    pub fn into_boxed(self) -> UpgDevice<Box<dyn UpgTransport>> {
+        self.0.into_boxed()
+    }
+
     pub fn list_ports() -> Result<Vec<SerialPortInfo>, String> {
         let ports = serialport::available_ports()
             .map_err(|e| format!("Failed to enumerate serial ports: {}", e))?;
@@ -709,7 +731,7 @@ impl UpgDevice<UartTransport> {
     /// trigger UART upgrade mode on the device before waiting for the protocol.
     pub fn open_port(path: &str, options: UartOptions) -> Result<Self, String> {
         let transport = UartTransport::open(path, options.clone())?;
-        let mut device = Self::new(transport);
+        let mut device = Self(UpgDevice::new(transport));
         log_verbose!(
             "Connecting to ArtInChip UART device on '{}' at {} bps ...",
             path,
@@ -744,8 +766,7 @@ impl UpgDevice<UartTransport> {
         Ok(device)
     }
 
-    /// Probe every serial port for an ArtInChip bootloader and return the first
-    /// responsive device.
+    /// Probe serial ports and return the sole responsive ArtInChip bootloader.
     ///
     /// Auto-probing never sends console commands to arbitrary ports. If no
     /// device answers and `auto_enter` is enabled, the trigger is only used
@@ -756,6 +777,7 @@ impl UpgDevice<UartTransport> {
             return Err("No serial ports found".to_string());
         }
         let mut last_err = String::new();
+        let mut candidate = None;
         for port in &ports {
             let mut probe = options.clone();
             probe.connect_timeout = Duration::from_millis(1500);
@@ -767,7 +789,7 @@ impl UpgDevice<UartTransport> {
                     continue;
                 }
             };
-            let mut device = Self::new(probe_port);
+            let mut device = Self(UpgDevice::new(probe_port));
             log_verbose!("Probing '{}' ...", port.port_name);
             if device
                 .transport_mut()
@@ -776,10 +798,25 @@ impl UpgDevice<UartTransport> {
             {
                 continue;
             }
-            if device.get_hwinfo().is_err() {
+            if !device
+                .get_hwinfo()
+                .is_ok_and(|info| info.magic_str() == "HWINFO")
+            {
                 continue;
             }
-            log_verbose!("ArtInChip UART device found on '{}'.", port.port_name);
+            if candidate.is_some() {
+                return Err(
+                    "Multiple ArtInChip UART devices answered; specify --uart <PORT>".into(),
+                );
+            }
+            candidate = Some(device);
+        }
+
+        if let Some(mut device) = candidate {
+            log_verbose!(
+                "ArtInChip UART device found on '{}'.",
+                device.transport_mut().port_name()
+            );
             if let Some(speed) = options.max_baudrate {
                 if speed > options.baudrate {
                     device.set_max_baudrate(speed)?;
@@ -920,14 +957,7 @@ mod tests {
     #[test]
     fn packs_short_frame_with_big_endian_crc() {
         let frame = pack_frame(3, &[0xAA, 0xBB]);
-        let crc = crc16_ccitt(&[0xAA, 0xBB]);
-        assert_eq!(frame[0], SOH);
-        assert_eq!(frame[1], 3);
-        assert_eq!(frame[2], 255 - 3);
-        assert_eq!(frame[3], 2);
-        assert_eq!(&frame[4..6], &[0xAA, 0xBB]);
-        assert_eq!(frame[6], (crc >> 8) as u8);
-        assert_eq!(frame[7], (crc & 0xFF) as u8);
+        assert_eq!(frame, [0x01, 0x03, 0xfc, 0x02, 0xaa, 0xbb, 0xe4, 0x05]);
     }
 
     #[test]
@@ -939,6 +969,7 @@ mod tests {
         assert_eq!(frame[2], 255 - 9);
         assert_eq!(frame.len(), LONG_FRAME_DATA + 5);
         assert_eq!(&frame[3..3 + LONG_FRAME_DATA], &data[..]);
+        assert_eq!(&frame[3 + LONG_FRAME_DATA..], &[0xbc, 0xa7]);
     }
 
     #[test]

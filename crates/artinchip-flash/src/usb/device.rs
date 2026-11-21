@@ -44,7 +44,7 @@ const START_WRITE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use crate::device::{BurnCallback, BurnEvent, BurnOptions};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceInfo {
     pub bus_number: u8,
     pub address: u8,
@@ -52,7 +52,17 @@ pub struct DeviceInfo {
     pub product_id: u16,
     pub port_path: String,
     pub speed: String,
+    /// The device was enumerated by libusb, so selecting it and attempting a
+    /// real `device.open()` is allowed.  This is deliberately *not* protocol
+    /// readiness: IOKit may still refuse the open, and no UPG query has run.
     pub ready: bool,
+    /// IOKit's configured/interface view on macOS.  Diagnostic only; it never
+    /// overrides libusb enumeration or gates an open attempt.
+    pub ioreg_ready: Option<bool>,
+    /// Protocol readiness from an actual interface claim + UPG query.
+    /// `None` means "not probed yet"; only a successful probe sets `Some(true)`.
+    pub protocol_ready: Option<bool>,
+    /// Latest diagnostic detail (for example a macOS IOKit state warning).
     pub status: Option<String>,
 }
 
@@ -76,6 +86,7 @@ pub enum DeviceSelector {
     Unique,
     /// Stable physical USB port path, e.g. `9-2`.
     PortPath(String),
+    PhysicalPort(u8, String),
     /// Volatile bus:address pair, e.g. `1:45`.
     BusAddress(u8, u8),
 }
@@ -128,10 +139,14 @@ fn select_candidate(
                 describe(many)
             )),
         },
-        DeviceSelector::PortPath(path) => {
+        DeviceSelector::PortPath(path) | DeviceSelector::PhysicalPort(_, path) => {
             let found: Vec<_> = candidates
                 .iter()
-                .filter(|(_, _, candidate_path)| candidate_path == path)
+                .filter(|(bus, _, candidate_path)| {
+                    !path.is_empty()
+                        && candidate_path == path
+                        && !matches!(selector, DeviceSelector::PhysicalPort(wanted, _) if wanted != bus)
+                })
                 .collect();
             match found.as_slice() {
                 [one] => Ok((one.0, one.1)),
@@ -164,6 +179,20 @@ fn select_candidate(
     }
 }
 
+fn pin_candidate(
+    selector: &DeviceSelector,
+    candidates: &[(u8, u8, String)],
+) -> Result<DeviceSelector, String> {
+    let (bus, address) = select_candidate(selector, candidates)?;
+    let path = candidates
+        .iter()
+        .find(|candidate| (candidate.0, candidate.1) == (bus, address))
+        .map(|candidate| candidate.2.as_str())
+        .filter(|path| !path.is_empty())
+        .ok_or("Selected USB device has no stable physical port path")?;
+    Ok(DeviceSelector::PhysicalPort(bus, path.to_owned()))
+}
+
 /// USB transport for the ArtInChip UPG protocol (CBW/CSW over bulk endpoints).
 pub struct UsbTransport {
     handle: DeviceHandle<rusb::Context>,
@@ -177,10 +206,38 @@ pub struct UsbTransport {
     port_path: String,
 }
 
-/// Backwards compatible alias: the USB bound device.
-pub type AicDevice = UpgDevice<UsbTransport>;
+/// A UPG device bound to a claimed USB interface and its physical-port lock.
+pub struct AicDevice(UpgDevice<UsbTransport>);
 
-impl UpgDevice<UsbTransport> {
+impl std::ops::Deref for AicDevice {
+    type Target = UpgDevice<UsbTransport>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AicDevice {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AicDevice {
+    /// Erase the transport type while retaining the USB session and lock.
+    pub fn into_boxed(self) -> UpgDevice<Box<dyn UpgTransport>> {
+        self.0.into_boxed()
+    }
+
+    /// Resolve a selector to one stable physical port without claiming the USB interface.
+    pub fn pin_selector(selector: &DeviceSelector) -> Result<DeviceSelector, String> {
+        let candidates: Vec<_> = scan_devices_libusb()?
+            .into_iter()
+            .map(|device| (device.bus_number, device.address, device.port_path))
+            .collect();
+        pin_candidate(selector, &candidates)
+    }
+
     pub fn list_usb_devices() -> Result<Vec<UsbDeviceInfo>, String> {
         let context = rusb::Context::new().map_err(|e| format!("Failed to init USB: {}", e))?;
         let devices = context
@@ -218,17 +275,25 @@ impl UpgDevice<UsbTransport> {
     }
 
     pub fn scan_devices() -> Result<Vec<DeviceInfo>, String> {
+        let devices = scan_devices_libusb()?;
         #[cfg(target_os = "macos")]
-        {
-            if let Ok(devices) = scan_devices_macos_ioreg() {
-                return Ok(devices);
-            }
-        }
-        scan_devices_libusb()
+        let devices = {
+            let mut devices = devices;
+            apply_macos_diagnostics(&mut devices);
+            devices
+        };
+        Ok(devices)
     }
 
     pub fn scan_devices_libusb() -> Result<Vec<DeviceInfo>, String> {
         scan_devices_libusb()
+    }
+
+    /// Devices that can be selected for a real open attempt.  libusb
+    /// enumeration is authoritative; macOS IOKit state is attached as a
+    /// diagnostic only, never as a hard `ready=false` override.
+    pub fn scan_selectable_devices() -> Result<Vec<DeviceInfo>, String> {
+        Self::scan_devices()
     }
 
     pub fn scan_devices_fast() -> Result<Vec<DeviceInfo>, String> {
@@ -278,7 +343,7 @@ impl UpgDevice<UsbTransport> {
     ) -> Result<Self, String> {
         let transport =
             UsbTransport::open_matching_with_lock(selector, recover_endpoints, access_lock)?;
-        Ok(Self::new(transport))
+        Ok(Self(UpgDevice::new(transport)))
     }
 }
 
@@ -288,11 +353,6 @@ impl UsbTransport {
         recover_endpoints: bool,
         access_lock: UsbAccessLock,
     ) -> Result<Self, String> {
-        #[cfg(target_os = "macos")]
-        if let Some(err) = macos_preflight_open_error(None) {
-            return Err(err);
-        }
-
         let context = rusb::Context::new().map_err(|e| format!("Failed to init USB: {}", e))?;
         let devices = context
             .devices()
@@ -335,55 +395,68 @@ impl UsbTransport {
             if (device.bus_number(), device.address()) != wanted {
                 continue;
             }
-            #[cfg(target_os = "macos")]
-            if let Err(e) = macos_check_device_ready(device.address()) {
-                return Err(format!(
-                    "Found ArtInChip device at bus {} address {}, but macOS has not configured it for USB transfers: {}",
-                    device.bus_number(),
-                    device.address(),
-                    e
-                ));
-            }
-            let handle = device.open().map_err(|e| {
+
+            // Attempt the real libusb open first.  macOS IOKit state is only
+            // diagnostic: it must never replace the libusb error (or success).
+            let handle = match device.open() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let config_error = device.config_descriptor(0).err();
+                    let active_error = device.active_config_descriptor().err();
+                    let mut detail = format_usb_open_error(&error, device.address());
+                    if let Some(config_error) = config_error {
+                        detail.push_str(&format!(
+                            "; configuration descriptor 0 also failed: {}",
+                            format_usb_error(&config_error)
+                        ));
+                    }
+                    if let Some(active_error) = active_error {
+                        detail.push_str(&format!(
+                            "; active configuration descriptor also failed: {}",
+                            format_usb_error(&active_error)
+                        ));
+                    }
+                    return Err(format!(
+                        "Found ArtInChip device at bus {} address {}, but failed to open it: {}",
+                        device.bus_number(),
+                        device.address(),
+                        detail
+                    ));
+                }
+            };
+
+            let config = device.config_descriptor(0).map_err(|error| {
                 format!(
-                    "Found ArtInChip device at bus {} address {}, but failed to open it: {}",
+                    "Opened ArtInChip device at bus {} address {}, but libusb could not read configuration descriptor 0: {}. This points to a device-side USB descriptor/configuration problem or an OS enumeration failure.",
                     device.bus_number(),
                     device.address(),
-                    format_usb_open_error(e, device.address())
+                    format_usb_error(&error)
                 )
             })?;
+            validate_configuration_endpoints(&config)?;
+            log_configuration_descriptor(&config);
+            match device.active_config_descriptor() {
+                Ok(active) => log_configuration_descriptor(&active),
+                Err(error) => log_verbose!(
+                    "  Active configuration descriptor unavailable: {}",
+                    format_usb_error(&error)
+                ),
+            }
+
             if let Ok(active) = handle.kernel_driver_active(0) {
                 if active {
                     let _ = handle.detach_kernel_driver(0);
                 }
             }
-            if let Ok(desc) = device.config_descriptor(0) {
-                for iface in desc.interfaces() {
-                    for desc in iface.descriptors() {
-                        log_verbose!(
-                            "  Interface {}: {} endpoints",
-                            desc.interface_number(),
-                            desc.num_endpoints()
-                        );
-                        for ep in desc.endpoint_descriptors() {
-                            log_verbose!(
-                                "    EP 0x{:02x} {} max_packet={}",
-                                ep.address(),
-                                if ep.direction() == rusb::Direction::In {
-                                    "IN"
-                                } else {
-                                    "OUT"
-                                },
-                                ep.max_packet_size()
-                            );
-                        }
-                    }
-                }
-            }
 
-            handle
-                .claim_interface(0)
-                .map_err(|e| format!("Failed to claim interface: {}", e))?;
+            handle.claim_interface(0).map_err(|error| {
+                format!(
+                    "Failed to claim interface 0 on ArtInChip device bus {} address {}: {}. The device may be held by another process/driver.",
+                    device.bus_number(),
+                    device.address(),
+                    format_usb_error(&error)
+                )
+            })?;
 
             let port_path = device
                 .port_numbers()
@@ -425,11 +498,10 @@ impl UsbTransport {
     fn reopen(&mut self) -> Result<(), String> {
         // Re-select by the stable physical port path.  Never fall back to
         // "first device": that could silently burn a different board.
-        let selector = if self.port_path.is_empty() {
-            DeviceSelector::BusAddress(self.bus_number, self.address)
-        } else {
-            DeviceSelector::PortPath(self.port_path.clone())
-        };
+        if self.port_path.is_empty() {
+            return Err("Cannot reconnect safely without a physical USB port path".to_string());
+        }
+        let selector = DeviceSelector::PhysicalPort(self.bus_number, self.port_path.clone());
         let replacement =
             UsbTransport::open_matching_with_lock(selector, false, self._access_lock.clone())?;
         if !self.port_path.is_empty() && replacement.port_path != self.port_path {
@@ -920,6 +992,8 @@ fn scan_devices_libusb() -> Result<Vec<DeviceInfo>, String> {
             port_path,
             speed: format!("{:?}", device.speed()),
             ready: true,
+            ioreg_ready: None,
+            protocol_ready: None,
             status: None,
         });
     }
@@ -937,61 +1011,45 @@ fn scan_devices_macos_ioreg() -> Result<Vec<DeviceInfo>, String> {
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|e| format!("ioreg output is not UTF-8: {}", e))?;
-
-    let mut found = Vec::new();
-    let mut current: Option<(IoregUsbDevice, String)> = None;
-    for line in text.lines() {
-        if line.contains("<class IOUSBHostDevice") {
-            if let Some((device, _)) = current.take() {
-                push_ioreg_device(&mut found, Some(device));
-            }
-            current = Some((
-                IoregUsbDevice::default(),
-                ioreg_device_property_prefix(line),
-            ));
-            continue;
-        }
-        let Some((device, property_prefix)) = current.as_mut() else {
-            continue;
-        };
-        if line.contains("<class IOUSBHostInterface") {
-            device.has_interface = true;
-            continue;
-        }
-        if line == format!("{} }}", property_prefix) {
-            if let Some((device, _)) = current.take() {
-                push_ioreg_device(&mut found, Some(device));
-            }
-            continue;
-        }
-        if !line.starts_with(property_prefix.as_str()) {
-            continue;
-        }
-
-        if let Some(value) = parse_ioreg_number(line, "idVendor") {
-            device.vendor_id = Some(value as u16);
-        } else if let Some(value) = parse_ioreg_number(line, "idProduct") {
-            device.product_id = Some(value as u16);
-        } else if parse_ioreg_number(line, "kUSBCurrentConfiguration").is_some() {
-            device.configured = true;
-        } else if let Some(value) = parse_ioreg_number(line, "kUSBAddress")
-            .or_else(|| parse_ioreg_number(line, "USB Address"))
-        {
-            device.address = Some(value as u8);
-        } else if let Some(value) = parse_ioreg_number(line, "locationID") {
-            device.location_id = Some(value as u32);
-        } else if let Some(value) = parse_ioreg_number(line, "USBSpeed") {
-            device.usb_speed = Some(value as u8);
-        }
-    }
-    if let Some((device, _)) = current {
-        push_ioreg_device(&mut found, Some(device));
-    }
-    Ok(found)
+    Ok(parse_ioreg_devices(&text))
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Default)]
+fn apply_macos_diagnostics(devices: &mut [DeviceInfo]) {
+    let Ok(statuses) = scan_devices_macos_ioreg() else {
+        return;
+    };
+    merge_ioreg_diagnostics(devices, &statuses);
+}
+
+/// Merge IOKit diagnostics without touching libusb enumeration (`ready`) or
+/// protocol readiness.  A missing configuration/interface is useful evidence,
+/// but it must never block a real libusb open attempt.
+#[cfg(any(target_os = "macos", test))]
+fn merge_ioreg_diagnostics(devices: &mut [DeviceInfo], statuses: &[DeviceInfo]) {
+    for device in devices {
+        let by_path = statuses
+            .iter()
+            .find(|status| !device.port_path.is_empty() && status.port_path == device.port_path);
+        let by_address = || {
+            statuses.iter().find(|status| {
+                status.address != 0
+                    && status.address == device.address
+                    && (status.bus_number == device.bus_number || status.bus_number == 0)
+            })
+        };
+        let matching = by_path.or_else(by_address);
+        if let Some(status) = matching {
+            device.ioreg_ready = Some(status.ioreg_ready.unwrap_or(status.ready));
+            if status.status.is_some() {
+                device.status.clone_from(&status.status);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct IoregUsbDevice {
     vendor_id: Option<u16>,
     product_id: Option<u16>,
@@ -1002,7 +1060,79 @@ struct IoregUsbDevice {
     has_interface: bool,
 }
 
-#[cfg(target_os = "macos")]
+/// Parse `ioreg -r -c IOUSBHostDevice -l -w 0 -d 2` output.
+///
+/// A device's property block closes before its child interface nodes appear,
+/// so the parser keeps collecting the whole root subtree until the next
+/// top-level device.  Class names are matched by suffix so both
+/// `IOUSBHostInterface` and `AppleUSBHostInterface` count.
+#[cfg(any(target_os = "macos", test))]
+fn parse_ioreg_devices(text: &str) -> Vec<DeviceInfo> {
+    let mut found = Vec::new();
+    let mut current: Option<(IoregUsbDevice, String, usize)> = None;
+
+    for line in text.lines() {
+        let class = ioreg_class_name(line);
+        let indent = ioreg_node_indent(line);
+
+        if let Some(class) = class {
+            if ioreg_is_device_class(class) {
+                if let Some((_, _, start_indent)) = current.as_ref() {
+                    if indent > *start_indent {
+                        // A nested USB host device is not part of the root
+                        // property block we are parsing.
+                        continue;
+                    }
+                }
+                if let Some((device, _, _)) = current.take() {
+                    push_ioreg_device(&mut found, Some(device));
+                }
+                current = Some((
+                    IoregUsbDevice::default(),
+                    ioreg_device_property_prefix(line),
+                    indent,
+                ));
+                continue;
+            } else if ioreg_is_interface_class(class) {
+                if let Some((device, _, _)) = current.as_mut() {
+                    device.has_interface = true;
+                }
+                continue;
+            }
+        }
+
+        let Some((device, property_prefix, start_indent)) = current.as_mut() else {
+            continue;
+        };
+        if property_prefix.is_empty()
+            || !ioreg_line_matches_property(line, property_prefix, *start_indent)
+        {
+            continue;
+        }
+
+        if let Some(value) = parse_ioreg_number(line, "idVendor") {
+            device.vendor_id = Some(value as u16);
+        } else if let Some(value) = parse_ioreg_number(line, "idProduct") {
+            device.product_id = Some(value as u16);
+        } else if let Some(value) = parse_ioreg_number(line, "kUSBCurrentConfiguration") {
+            device.configured = value > 0;
+        } else if let Some(value) = parse_ioreg_number(line, "kUSBAddress")
+            .or_else(|| parse_ioreg_number(line, "USB Address"))
+        {
+            device.address = Some(value as u8);
+        } else if let Some(value) = parse_ioreg_number(line, "locationID") {
+            device.location_id = Some(value as u32);
+        } else if let Some(value) = parse_ioreg_number(line, "USBSpeed") {
+            device.usb_speed = Some(value as u8);
+        }
+    }
+    if let Some((device, _, _)) = current {
+        push_ioreg_device(&mut found, Some(device));
+    }
+    found
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn push_ioreg_device(found: &mut Vec<DeviceInfo>, device: Option<IoregUsbDevice>) {
     let Some(device) = device else {
         return;
@@ -1025,18 +1155,58 @@ fn push_ioreg_device(found: &mut Vec<DeviceInfo>, device: Option<IoregUsbDevice>
             .map(usb_speed_label)
             .unwrap_or("Unknown")
             .to_string(),
-        ready: status.is_none(),
+        // IOKit found the device, so it is selectable, but this is not
+        // protocol readiness and it must not gate a later libusb open.
+        ready: true,
+        ioreg_ready: Some(status.is_none()),
+        protocol_ready: None,
         status,
     });
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_node_indent(line: &str) -> usize {
+    line.split_once("+-o ")
+        .map(|(indent, _)| indent.len())
+        .unwrap_or(usize::MAX)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_class_name(line: &str) -> Option<&str> {
+    let rest = line.split_once("<class ")?.1;
+    let end = rest
+        .find(|ch: char| ch == ',' || ch == '>' || ch.is_whitespace())
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_is_device_class(class: &str) -> bool {
+    class.ends_with("USBHostDevice")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_is_interface_class(class: &str) -> bool {
+    class.ends_with("USBHostInterface")
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn ioreg_device_property_prefix(device_line: &str) -> String {
     let indent = device_line.split("+-o ").next().unwrap_or_default();
     format!("{}  |", indent)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_line_matches_property(line: &str, bar_prefix: &str, indent: usize) -> bool {
+    if line.starts_with(bar_prefix) {
+        return true;
+    }
+    // ioreg omits the "|" column when a node has no following siblings.
+    let plain_prefix = format!("{}{}", " ".repeat(indent), "    ");
+    line.starts_with(&plain_prefix)
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn parse_ioreg_number(line: &str, key: &str) -> Option<u64> {
     let pattern = format!("\"{}\" = ", key);
     let value = line.split_once(&pattern)?.1.trim();
@@ -1052,7 +1222,7 @@ fn parse_ioreg_number(line: &str, key: &str) -> Option<u64> {
         })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn location_id_to_port_path(location_id: u32) -> String {
     let path = location_id >> 16;
     let text = format!("{:04x}", path);
@@ -1068,7 +1238,7 @@ fn location_id_to_port_path(location_id: u32) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn usb_speed_label(speed: u8) -> &'static str {
     match speed {
         1 => "Low/Full",
@@ -1080,54 +1250,15 @@ fn usb_speed_label(speed: u8) -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_preflight_open_error(location: Option<(u8, u8)>) -> Option<String> {
+fn macos_ioreg_diagnostic(address: u8) -> Option<String> {
     let devices = scan_devices_macos_ioreg().ok()?;
-    let matching = devices
+    devices
         .iter()
-        .filter(|device| {
-            location
-                .map(|(bus, address)| device.bus_number == bus && device.address == address)
-                .unwrap_or(true)
-        })
-        .collect::<Vec<_>>();
-    if matching.is_empty() || matching.iter().any(|device| device.ready) {
-        return None;
-    }
-    matching.first().map(|device| {
-        format!(
-            "Found ArtInChip device at bus {} address {}, but macOS has not configured it for USB transfers: {}",
-            device.bus_number,
-            device.address,
-            device.status.as_deref().unwrap_or("not ready")
-        )
-    })
+        .find(|device| device.address == address)
+        .and_then(|device| device.status.clone())
 }
 
-#[cfg(target_os = "macos")]
-fn macos_check_device_ready(address: u8) -> Result<(), String> {
-    let output = Command::new("ioreg")
-        .args(["-r", "-c", "IOUSBHostDevice", "-l", "-w", "0", "-d", "2"])
-        .output()
-        .map_err(|e| format!("failed to inspect IOKit USB state: {}", e))?;
-    if !output.status.success() {
-        return Err(format!("ioreg exited with {}", output.status));
-    }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|e| format!("ioreg output is not UTF-8: {}", e))?;
-
-    let Some(block) = find_macos_aic_device_block(&text, address) else {
-        return Ok(());
-    };
-    if let Some(status) = macos_not_ready_status(
-        block.contains("\"kUSBCurrentConfiguration\" = "),
-        block.contains("<class IOUSBHostInterface"),
-    ) {
-        return Err(status);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_not_ready_status(configured: bool, has_interface: bool) -> Option<String> {
     if configured && has_interface {
         return None;
@@ -1138,42 +1269,12 @@ fn macos_not_ready_status(configured: bool, has_interface: bool) -> Option<Strin
         reasons.push("missing kUSBCurrentConfiguration");
     }
     if !has_interface {
-        reasons.push("no IOUSBHostInterface endpoints");
+        reasons.push("no USBHostInterface child");
     }
     Some(format!(
-        "{}. Reconnect the board in upgrade mode, preferably directly to the Mac without a hub; if it persists, power-cycle the board or reboot macOS.",
+        "IOKit reports: {}. This is diagnostic only and does not block libusb access. Reconnect the board in upgrade mode, preferably directly to the Mac without a hub; if it persists, power-cycle the board or reboot macOS.",
         reasons.join(", ")
     ))
-}
-
-#[cfg(target_os = "macos")]
-fn find_macos_aic_device_block(text: &str, address: u8) -> Option<String> {
-    let mut current = String::new();
-    for line in text.lines() {
-        if line.starts_with("+-o ") && line.contains("<class IOUSBHostDevice") {
-            if macos_block_matches_aic(&current, address) {
-                return Some(current);
-            }
-            current.clear();
-        }
-        if !current.is_empty() || line.starts_with("+-o ") {
-            current.push_str(line);
-            current.push('\n');
-        }
-    }
-    if macos_block_matches_aic(&current, address) {
-        Some(current)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_block_matches_aic(block: &str, address: u8) -> bool {
-    block.contains("\"idVendor\" = 13251")
-        && block.contains("\"idProduct\" = 26231")
-        && (block.contains(&format!("\"kUSBAddress\" = {}", address))
-            || block.contains(&format!("\"USB Address\" = {}", address)))
 }
 
 #[derive(Clone)]
@@ -1232,24 +1333,128 @@ fn usb_access_lock_path() -> Result<PathBuf, String> {
 }
 
 fn platform_config_dir() -> PathBuf {
-    crate::standalone::default_app_dir()
+    crate::paths::config_dir("artinchip-flash")
 }
 
-fn format_usb_open_error(err: rusb::Error, _address: u8) -> String {
+fn format_usb_error(err: &rusb::Error) -> String {
+    format!(
+        "{} (rusb::Error::{:?}, libusb code {})",
+        err,
+        err,
+        libusb_error_code(err)
+    )
+}
+
+fn libusb_error_code(err: &rusb::Error) -> i32 {
+    match err {
+        rusb::Error::Io => -1,
+        rusb::Error::InvalidParam => -2,
+        rusb::Error::Access => -3,
+        rusb::Error::NoDevice => -4,
+        rusb::Error::NotFound => -5,
+        rusb::Error::Busy => -6,
+        rusb::Error::Timeout => -7,
+        rusb::Error::Overflow => -8,
+        rusb::Error::Pipe => -9,
+        rusb::Error::Interrupted => -10,
+        rusb::Error::NoMem => -11,
+        rusb::Error::NotSupported => -12,
+        rusb::Error::BadDescriptor | rusb::Error::Other => -99,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn format_usb_open_error(err: &rusb::Error, address: u8) -> String {
+    let mut text = format_usb_error(err);
     #[cfg(target_os = "macos")]
     {
-        if err == rusb::Error::Other {
-            let state = macos_check_device_ready(_address)
-                .err()
-                .map(|reason| format!("; IOKit state: {}", reason))
-                .unwrap_or_default();
-            return format!(
-                "Other error (macOS IOKit refused USBDeviceOpen{}; close other artinchip-flash/AiBurn instances, then unplug and reconnect the board)",
-                state
+        if let Some(reason) = macos_ioreg_diagnostic(address) {
+            text.push_str(&format!("; IOKit state: {}", reason));
+        }
+        if *err == rusb::Error::Other {
+            text.push_str(
+                "; macOS IOKit may have refused USBDeviceOpen. Close other artinchip-flash/AiBurn instances, then unplug and reconnect the board",
             );
         }
     }
-    format!("{}", err)
+    text
+}
+
+#[cfg(not(target_os = "macos"))]
+fn format_usb_open_error(err: &rusb::Error, _address: u8) -> String {
+    format_usb_error(err)
+}
+
+fn validate_required_endpoint_addresses(addresses: &[u8]) -> Result<(), String> {
+    let missing = [BULK_OUT_EP, BULK_IN_EP]
+        .into_iter()
+        .filter(|required| !addresses.contains(required))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "configuration descriptor is missing required bulk endpoint(s): {}",
+        missing
+            .iter()
+            .map(|address| format!("0x{address:02x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+fn validate_configuration_endpoints(config: &rusb::ConfigDescriptor) -> Result<(), String> {
+    let mut interface_found = false;
+    let mut endpoints = Vec::new();
+    for interface in config.interfaces() {
+        for setting in interface.descriptors() {
+            if setting.interface_number() != 0 {
+                continue;
+            }
+            interface_found = true;
+            for endpoint in setting.endpoint_descriptors() {
+                endpoints.push(endpoint.address());
+            }
+        }
+    }
+    if !interface_found {
+        return Err(
+            "configuration descriptor has no interface 0; this is a device-side USB descriptor/configuration problem"
+                .to_string(),
+        );
+    }
+    validate_required_endpoint_addresses(&endpoints)
+}
+
+fn log_configuration_descriptor(config: &rusb::ConfigDescriptor) {
+    log_verbose!(
+        "  Configuration {}: {} interface(s)",
+        config.number(),
+        config.num_interfaces()
+    );
+    for interface in config.interfaces() {
+        for setting in interface.descriptors() {
+            log_verbose!(
+                "  Interface {} alt {}: {} endpoints",
+                setting.interface_number(),
+                setting.setting_number(),
+                setting.num_endpoints()
+            );
+            for endpoint in setting.endpoint_descriptors() {
+                log_verbose!(
+                    "    EP 0x{:02x} {} {:?} max_packet={}",
+                    endpoint.address(),
+                    if endpoint.direction() == rusb::Direction::In {
+                        "IN"
+                    } else {
+                        "OUT"
+                    },
+                    endpoint.transfer_type(),
+                    endpoint.max_packet_size()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1305,6 +1510,21 @@ mod tests {
     }
 
     #[test]
+    fn a_volatile_selection_pins_to_one_stable_port() {
+        let candidates = [(1, 15, "9-2".into()), (1, 16, "9-3".into())];
+        assert!(pin_candidate(&DeviceSelector::Unique, &candidates).is_err());
+        assert_eq!(
+            pin_candidate(&DeviceSelector::BusAddress(1, 15), &candidates).unwrap(),
+            DeviceSelector::PhysicalPort(1, "9-2".into()),
+        );
+        assert!(pin_candidate(
+            &DeviceSelector::BusAddress(1, 15),
+            &[(1, 15, String::new())]
+        )
+        .is_err());
+    }
+
+    #[test]
     fn selector_picks_port_path_and_rejects_missing() {
         let candidates = vec![(1, 10, "9-2".to_string()), (1, 11, "9-3".to_string())];
         assert_eq!(
@@ -1319,5 +1539,217 @@ mod tests {
             (1, 10)
         );
         assert!(select_candidate(&DeviceSelector::BusAddress(1, 99), &candidates).is_err());
+    }
+
+    #[test]
+    fn physical_selector_follows_address_changes_without_following_another_bus_or_port() {
+        let selector = DeviceSelector::PhysicalPort(1, "9-2".to_owned());
+        let before = [(1, 10, "9-2".to_owned())];
+        let after = [
+            (1, 10, "9-3".to_owned()),
+            (2, 21, "9-2".to_owned()),
+            (1, 22, "9-2".to_owned()),
+        ];
+        assert_eq!(select_candidate(&selector, &before), Ok((1, 10)));
+        assert_eq!(select_candidate(&selector, &after), Ok((1, 22)));
+        assert!(select_candidate(&selector, &after[..2]).is_err());
+    }
+
+    #[test]
+    fn parses_macos_27_unconfigured_aic_device_without_blocking_enumeration() {
+        let text = r#"
++-o IOUSBHostDevice@00110000  <class IOUSBHostDevice, id 0x100003fb6, registered, matched, active, busy 0 (5073 ms), retain 15>
+  | {
+  |   "USBSpeed" = 3
+  |   "UsbLinkSpeed" = 480000000
+  |   "idProduct" = 26231
+  |   "bDeviceClass" = 0
+  |   "bNumConfigurations" = 1
+  |   "USB Address" = 7
+  |   "locationID" = 1114112
+  |   "Device Speed" = 2
+  |   "idVendor" = 13251
+  |   "kUSBAddress" = 7
+  | }
+  |
+  +-o AppleUSBHostCompositeDevice  <class AppleUSBHostCompositeDevice, id 0x100003fd3, !registered, !matched, active, busy 0, retain 5>
+      {
+        "IOProviderClass" = "IOUSBHostDevice"
+        "bDeviceClass" = 0
+      }
+"#;
+        let devices = parse_ioreg_devices(text);
+        assert_eq!(devices.len(), 1);
+        let device = &devices[0];
+        assert_eq!(device.bus_number, 0);
+        assert_eq!(device.address, 7);
+        assert_eq!(device.port_path, "1-1");
+        assert_eq!(device.speed, "High");
+        assert!(
+            device.ready,
+            "IOKit detection must keep the device selectable"
+        );
+        assert_eq!(device.ioreg_ready, Some(false));
+        assert_eq!(device.protocol_ready, None);
+        let status = device.status.as_deref().unwrap();
+        assert!(status.contains("kUSBCurrentConfiguration"), "{status}");
+        assert!(status.contains("USBHostInterface"), "{status}");
+        assert!(status.contains("does not block libusb"), "{status}");
+    }
+
+    #[test]
+    fn parses_interface_child_after_the_device_property_block() {
+        let text = r#"
++-o IOUSBHostDevice@00120000  <class IOUSBHostDevice, id 0x100003f03, registered, matched, active, busy 0 (59 ms), retain 37>
+  | {
+  |   "USBSpeed" = 3
+  |   "idProduct" = 26231
+  |   "USB Address" = 4
+  |   "locationID" = 1179648
+  |   "kUSBCurrentConfiguration" = 1
+  |   "idVendor" = 13251
+  |   "kUSBAddress" = 4
+  | }
+  |
+  +-o AppleUSBHostInterface@0  <class AppleUSBHostInterface, id 0x100003f09, registered, matched, active, busy 0 (37 ms), retain 12>
+      {
+        "bInterfaceNumber" = 0
+        "bNumEndpoints" = 2
+      }
+"#;
+        let devices = parse_ioreg_devices(text);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].ioreg_ready, Some(true));
+        assert_eq!(devices[0].status, None);
+    }
+
+    #[test]
+    fn ioreg_zero_configuration_is_not_configured_and_class_suffixes_are_supported() {
+        let text = r#"
++-o AppleUSBHostDevice@00300000  <class AppleUSBHostDevice, id 0x42, registered, matched, active, busy 0, retain 3>
+  | {
+  |   "idProduct" = 26231
+  |   "kUSBCurrentConfiguration" = 0
+  |   "idVendor" = 13251
+  | }
+  |
+  +-o IOUSBHostInterface@0  <class IOUSBHostInterface, id 0x43, registered, matched, active, busy 0, retain 3>
+      {
+        "bInterfaceNumber" = 0
+      }
+"#;
+        let devices = parse_ioreg_devices(text);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].ioreg_ready, Some(false));
+        assert!(devices[0]
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains("kUSBCurrentConfiguration")));
+    }
+
+    #[test]
+    fn parses_ioreg_output_without_vertical_bar_columns() {
+        let text = r#"
++-o IOUSBHostDevice@00200000  <class IOUSBHostDevice, id 0x55, registered, matched, active, busy 0, retain 2>
+  {
+    "USBSpeed" = 3
+    "idProduct" = 26231
+    "USB Address" = 8
+    "locationID" = 1114112
+    "kUSBCurrentConfiguration" = 1
+    "idVendor" = 13251
+  }
+  +-o IOUSBHostInterface@0  <class IOUSBHostInterface, id 0x56, registered, matched, active, busy 0, retain 2>
+      {
+        "bInterfaceNumber" = 0
+      }
+"#;
+        let devices = parse_ioreg_devices(text);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].address, 8);
+        assert_eq!(devices[0].port_path, "1-1");
+        assert_eq!(devices[0].ioreg_ready, Some(true));
+        assert_eq!(devices[0].status, None);
+    }
+
+    #[test]
+    fn ioreg_device_blocks_end_at_the_next_root_device() {
+        let text = r#"
++-o IOUSBHostDevice@00110000  <class IOUSBHostDevice, id 0x1, registered, matched, active, busy 0, retain 1>
+  | {
+  |   "idProduct" = 26231
+  |   "USB Address" = 7
+  |   "kUSBCurrentConfiguration" = 1
+  |   "idVendor" = 13251
+  | }
+  |
+  +-o IOUSBHostInterface@0  <class IOUSBHostInterface, id 0x2, registered, matched, active, busy 0, retain 1>
+      {
+        "bInterfaceNumber" = 0
+      }
++-o IOUSBHostDevice@00120000  <class IOUSBHostDevice, id 0x3, registered, matched, active, busy 0, retain 1>
+  | {
+  |   "idProduct" = 26231
+  |   "USB Address" = 8
+  |   "idVendor" = 13251
+  | }
+"#;
+        let devices = parse_ioreg_devices(text);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].address, 7);
+        assert_eq!(devices[0].ioreg_ready, Some(true));
+        assert_eq!(devices[1].address, 8);
+        assert_eq!(devices[1].ioreg_ready, Some(false));
+    }
+
+    #[test]
+    fn ioreg_diagnostics_do_not_override_libusb_enumeration_or_protocol_state() {
+        let ioreg = parse_ioreg_devices(
+            r#"
++-o IOUSBHostDevice@00110000  <class IOUSBHostDevice, id 0x1, registered, matched, active, busy 0, retain 1>
+  | {
+  |   "idProduct" = 26231
+  |   "USB Address" = 7
+  |   "locationID" = 1114112
+  |   "idVendor" = 13251
+  | }
+"#,
+        );
+        let mut devices = vec![DeviceInfo {
+            bus_number: 0,
+            address: 7,
+            vendor_id: AIC_VID,
+            product_id: AIC_PID,
+            port_path: "1-1".to_string(),
+            speed: "High".to_string(),
+            ready: true,
+            ioreg_ready: None,
+            protocol_ready: None,
+            status: None,
+        }];
+        merge_ioreg_diagnostics(&mut devices, &ioreg);
+        assert!(devices[0].ready);
+        assert_eq!(devices[0].ioreg_ready, Some(false));
+        assert_eq!(devices[0].protocol_ready, None);
+        assert!(devices[0].status.is_some());
+    }
+
+    #[test]
+    fn usb_errors_keep_the_raw_rusb_variant_and_libusb_code() {
+        let text = format_usb_error(&rusb::Error::Other);
+        assert!(text.contains("Other error"), "{text}");
+        assert!(text.contains("rusb::Error::Other"), "{text}");
+        assert!(text.contains("libusb code -99"), "{text}");
+        assert!(format_usb_error(&rusb::Error::Busy).contains("libusb code -6"));
+    }
+
+    #[test]
+    fn required_bulk_endpoints_are_validated_explicitly() {
+        assert!(validate_required_endpoint_addresses(&[BULK_OUT_EP, BULK_IN_EP]).is_ok());
+        assert!(validate_required_endpoint_addresses(&[0x02, 0x81, 0x83]).is_ok());
+        let error = validate_required_endpoint_addresses(&[0x81]).unwrap_err();
+        assert!(error.contains("0x02"), "{error}");
+        let error = validate_required_endpoint_addresses(&[0x02]).unwrap_err();
+        assert!(error.contains("0x81"), "{error}");
     }
 }
