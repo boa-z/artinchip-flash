@@ -3,10 +3,12 @@
 import argparse
 from collections import Counter
 from functools import cache
+from http.client import HTTPException
 import json
 from pathlib import Path
 import re
 import subprocess
+import time
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -67,13 +69,23 @@ def check_licenses(packages):
 
 @cache
 def fetch(url):
-    try:
-        with urlopen(url, timeout=20) as response:
-            return response.read().decode("utf-8").strip()
-    except HTTPError as error:
-        if error.code in (404, 410):
-            return None
-        raise
+    # CI runners occasionally stall on a single raw.githubusercontent.com
+    # connection; retry transient failures instead of failing the build.
+    last_error = None
+    for attempt in range(4):
+        try:
+            with urlopen(url, timeout=30) as response:
+                return response.read().decode("utf-8").strip()
+        except HTTPError as error:
+            if error.code in (404, 410):
+                return None
+            if error.code < 500:
+                raise
+            last_error = error
+        except (TimeoutError, HTTPException, OSError) as error:
+            last_error = error
+        time.sleep(2 ** attempt)
+    raise last_error
 
 
 def upstream_license(package, root):
