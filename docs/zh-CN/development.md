@@ -59,4 +59,6 @@ D213 硬件验证待执行。使用可恢复的开发板和已知可用的固件
 
 项目源码、文档和自制资产采用 Apache-2.0，见 [LICENSE](../../LICENSE) 和 [NOTICE](../../NOTICE)。Rust 代码实现了 [Luban-Lite Bootloader 与 UPG 源码](https://github.com/artinchip/luban-lite/tree/77fbe30dd2de366fae702ece84e1694153d94591) 所记录的线格式。解析器参考 Luban-Lite 的 `mk_image.py`（GPL-2.0-or-later）中的固件布局。发行包包含独立的 Rust 实现，支持调用另行安装的 AiBurn 工具。
 
+`aic-upg-core` 中的原生 `convert` 命令是独立的 Rust 实现，覆盖 Luban-Lite 板级配置、AIC.FW META 布局、NAND 页表与 OOB 交织，依据为 `mk_image.py` 与 D13x Bootloader 源码中的格式说明。它读取生成该镜像所用的板级配置（`image_cfg.json`），不调用 SDK 的 Python 打包脚本。
+
 原生 libusb 使用 LGPL-2.1-or-later。Windows 包提供可替换 DLL 及包含上游源码、许可证和 vcpkg port 配方的 `libusb-source.zip`。Linux 和 macOS 使用共享库。CI 审计依赖许可证，并随包提供包含 Rust 依赖和内嵌字体授权的 `THIRD-PARTY-LICENSES.txt`。可用 `python3 scripts/dependency_licenses.py --target <rust-triple> --output THIRD-PARTY-LICENSES.txt` 在本地生成授权清单。

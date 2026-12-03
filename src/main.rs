@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
 };
 
+use artinchip_flash::image::{FlashMedia, RawImageRequest};
 use artinchip_flash::{FirmwareImage, FlashError};
 use artinchip_flash_app::build_info;
 use artinchip_flash_app::burn_stats::{self, BurnOutcome};
@@ -35,7 +36,7 @@ struct Cli {
     /// Verbose transport-level logging (CBW/CSW bytes, UART framing)
     #[arg(long, global = true)]
     verbose: bool,
-    /// Machine-readable output (scan, usb-list, serial-list, info, env-check, burn, stats, sd-list, update)
+    /// Machine-readable output (scan, usb-list, serial-list, info, convert, env-check, burn, stats, sd-list, update)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -58,7 +59,7 @@ mod gui_parity_tests {
             .get_subcommands()
             .map(|command| command.get_name())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
         for name in &names {
             let result = Cli::command().try_get_matches_from(["artinchip-flash", name, "--help"]);
             assert_eq!(result.unwrap_err().kind(), ErrorKind::DisplayHelp, "{name}");
@@ -88,6 +89,8 @@ mod gui_parity_tests {
             "serial-list --json",
             "burn image.img --plan --uart COM4 --baud 115200",
             "info image.img",
+            "convert --config /sdk/target/d13x/demo88-nor/pack/image_cfg.json image.img nand.raw",
+            "convert --config /sdk/target/d13x/demo88-nor/pack/image_cfg.json image.img nor.raw --media nor",
             "uart-monitor /dev/cu.serial",
             "env-check image.img",
             "install-usb-access",
@@ -183,6 +186,21 @@ enum Commands {
         image: Option<PathBuf>,
         #[command(flatten)]
         transport: TransportArgs,
+    },
+    /// Convert a production AIC.FW image into a raw NAND/NOR flash image
+    Convert {
+        /// Path to the production .img built from the same board config
+        #[arg(value_name = "IMAGE")]
+        image: PathBuf,
+        /// Raw flash image to create (must not exist yet)
+        #[arg(value_name = "OUTPUT")]
+        output: PathBuf,
+        /// Board config (image_cfg.json) the production image was built from
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// Expected flash medium; detected from the image header when omitted
+        #[arg(long, value_enum)]
+        media: Option<MediaMode>,
     },
     /// Interactive UART monitor: view device output and send console commands
     UartMonitor {
@@ -347,6 +365,22 @@ enum Commands {
     },
 }
 
+/// Flash medium selector for `convert`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MediaMode {
+    Nand,
+    Nor,
+}
+
+impl From<MediaMode> for FlashMedia {
+    fn from(mode: MediaMode) -> Self {
+        match mode {
+            MediaMode::Nand => FlashMedia::Nand,
+            MediaMode::Nor => FlashMedia::Nor,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ProgressMode {
     Auto,
@@ -428,6 +462,7 @@ fn main() {
                 | Commands::UsbList
                 | Commands::SerialList
                 | Commands::Info { .. }
+                | Commands::Convert { .. }
                 | Commands::EnvCheck { .. }
                 | Commands::Burn { .. }
                 | Commands::Stats { .. }
@@ -444,6 +479,12 @@ fn main() {
         Commands::UsbList => cmd_usb_list(cli.json),
         Commands::SerialList => cmd_serial_list(cli.json),
         Commands::Info { image, transport } => cmd_info(image, transport, cli.json),
+        Commands::Convert {
+            image,
+            output,
+            config,
+            media,
+        } => cmd_convert(&config, &image, &output, media, cli.json),
         Commands::Burn {
             image,
             no_reset,
@@ -771,6 +812,36 @@ fn cmd_info(image: Option<PathBuf>, transport: TransportArgs, json: bool) {
         }
         if let Some(media) = media {
             println!("  Storage media: {media}");
+        }
+    }
+}
+
+/// Convert a production AIC.FW image into a raw flash image.
+fn cmd_convert(
+    config: &std::path::Path,
+    image: &std::path::Path,
+    output: &std::path::Path,
+    media: Option<MediaMode>,
+    json: bool,
+) {
+    let request = RawImageRequest {
+        config,
+        image,
+        output,
+        media: media.map(FlashMedia::from),
+    };
+    match artinchip_flash::image::raw_image::convert(&request) {
+        Ok(report) => {
+            if json {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.format_text());
+                println!("Output: {}", output.display());
+            }
+        }
+        Err(error) => {
+            let code = if error.is_invalid() { 2 } else { 1 };
+            cli_error(code, error);
         }
     }
 }

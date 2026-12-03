@@ -3,7 +3,10 @@
 pub use aic_upg_core::{device, error, image, log_verbose, protocol, transport, verbosity};
 pub use device::{BurnEvent, BurnOptions, BurnPlan, UpgDevice};
 pub use error::FlashError;
-pub use image::{FirmwareImage, PreparedFlash};
+pub use image::{
+    convert_raw_image, FirmwareImage, FlashMedia, PreparedFlash, RawImageComponent, RawImageError,
+    RawImageReport, RawImageRequest,
+};
 pub use transport::UpgTransport;
 #[cfg(feature = "uart")]
 pub use uart::{UartDevice, UartOptions};

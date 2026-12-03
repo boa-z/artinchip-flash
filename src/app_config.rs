@@ -43,6 +43,15 @@ pub struct AppConfig {
     /// Media id for the pre-burn erase; empty means "take it from the image
     /// header's `media_dev_id`". Extension key (`[common] erase_media`).
     pub erase_media: String,
+    /// Tools → Raw image: board config (`image_cfg.json`) the image was built
+    /// from. Extension key (`[common] raw_image_config`).
+    pub raw_image_config: String,
+    /// Tools → Raw image: production AIC.FW image. Extension key
+    /// (`[common] raw_image_source`).
+    pub raw_image_source: String,
+    /// Tools → Raw image: raw flash output path. Extension key
+    /// (`[common] raw_image_output`).
+    pub raw_image_output: String,
 }
 
 impl Default for AppConfig {
@@ -79,6 +88,9 @@ impl Default for AppConfig {
             erase_all: false,
             force_upgrade: false,
             erase_media: String::new(),
+            raw_image_config: String::new(),
+            raw_image_source: String::new(),
+            raw_image_output: String::new(),
         }
     }
 }
@@ -147,7 +159,7 @@ impl AppConfig {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         let text = format!(
-            "[debug]\nauto_burn={}\nis_verbose={}\nread_device_log={}\nadb_scan={}\nretry_cnt={}\nblock_err_log={}\nshow_statistic={}\n\n[system]\nburn_timeout={}\nlanguage={}\ndb_inited={}\n\n[common]\nimage_path={}\nselected_parts=\"{}\"\napp_dir={}\naiburn_dir={}\nupgcmd_path={}\ntransport={}\nserial_port={}\nserial_baud={}\nserial_speed={}\nserial_auto_enter={}\nupdate_channel={}\nauto_check_update={}\nlast_update_check_unix={}\nerase_all={}\nforce_upgrade={}\nerase_media={}\n",
+            "[debug]\nauto_burn={}\nis_verbose={}\nread_device_log={}\nadb_scan={}\nretry_cnt={}\nblock_err_log={}\nshow_statistic={}\n\n[system]\nburn_timeout={}\nlanguage={}\ndb_inited={}\n\n[common]\nimage_path={}\nselected_parts=\"{}\"\napp_dir={}\naiburn_dir={}\nupgcmd_path={}\ntransport={}\nserial_port={}\nserial_baud={}\nserial_speed={}\nserial_auto_enter={}\nupdate_channel={}\nauto_check_update={}\nlast_update_check_unix={}\nerase_all={}\nforce_upgrade={}\nerase_media={}\nraw_image_config={}\nraw_image_source={}\nraw_image_output={}\n",
             bool_to_int(self.auto_burn),
             bool_to_int(self.verbose),
             bool_to_int(self.read_device_log),
@@ -174,6 +186,9 @@ impl AppConfig {
             bool_to_int(self.erase_all),
             bool_to_int(self.force_upgrade),
             self.erase_media,
+            self.raw_image_config,
+            self.raw_image_source,
+            self.raw_image_output,
         );
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -285,6 +300,9 @@ impl AppConfig {
             ("common", "erase_media") => {
                 self.erase_media = value.to_string();
             }
+            ("common", "raw_image_config") => self.raw_image_config = value.to_string(),
+            ("common", "raw_image_source") => self.raw_image_source = value.to_string(),
+            ("common", "raw_image_output") => self.raw_image_output = value.to_string(),
             _ => {}
         }
     }
@@ -443,6 +461,9 @@ mod tests {
         cfg.erase_all = true;
         cfg.force_upgrade = true;
         cfg.erase_media = "0".to_string();
+        cfg.raw_image_source = "/sdk/out/demo88-nand.img".to_string();
+        cfg.raw_image_output = "/tmp/demo88-nand.raw".to_string();
+        cfg.raw_image_config = "/sdk/target/d13x/demo88-nand/pack/image_cfg.json".to_string();
 
         cfg.save_to(&path).unwrap();
         let loaded = AppConfig::load_from(&path).unwrap();
@@ -466,6 +487,12 @@ mod tests {
         assert!(loaded.erase_all);
         assert!(loaded.force_upgrade);
         assert_eq!(loaded.erase_media, "0");
+        assert_eq!(loaded.raw_image_source, "/sdk/out/demo88-nand.img");
+        assert_eq!(loaded.raw_image_output, "/tmp/demo88-nand.raw");
+        assert_eq!(
+            loaded.raw_image_config,
+            "/sdk/target/d13x/demo88-nand/pack/image_cfg.json"
+        );
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

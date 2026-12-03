@@ -57,6 +57,8 @@ Use [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## Licensing and provenance
 
-Project source, docs and authored assets use Apache-2.0. See [LICENSE](../../LICENSE) and [NOTICE](../../NOTICE). The Rust code implements wire layouts referenced in the [Luban-Lite bootloader and UPG sources](https://github.com/artinchip/luban-lite/tree/77fbe30dd2de366fae702ece84e1694153d94591). The parser uses firmware layout information from Luban-Lite's GPL-2.0-or-later `mk_image.py`. The distribution contains the independent Rust implementation and supports separately installed AiBurn tools.
+The Rust project, docs and authored assets use Apache-2.0. See [LICENSE](../../LICENSE) and [NOTICE](../../NOTICE). The Rust code implements wire layouts referenced in the [Luban-Lite bootloader and UPG sources](https://github.com/artinchip/luban-lite/tree/77fbe30dd2de366fae702ece84e1694153d94591). The parser uses firmware layout information from Luban-Lite's GPL-2.0-or-later `mk_image.py`. The distribution contains the independent Rust implementation and supports separately installed AiBurn tools.
+
+The native `convert` command in `aic-upg-core` is an independent Rust implementation of the Luban-Lite board config, AIC.FW META layout, NAND page table and OOB interleave described by `mk_image.py` and the D13x bootloader sources. It reads the board config (`image_cfg.json`) that built the image and does not invoke the SDK's Python packer.
 
 Native libusb is LGPL-2.1-or-later. Windows packages ship the replaceable DLL and `libusb-source.zip` with upstream source, license and the vcpkg port recipe. Linux and macOS use shared libraries. CI audits dependency licenses and ships `THIRD-PARTY-LICENSES.txt`, including Rust dependencies and embedded font terms. Use `python3 scripts/dependency_licenses.py --target <rust-triple> --output THIRD-PARTY-LICENSES.txt` to generate the attributions locally.

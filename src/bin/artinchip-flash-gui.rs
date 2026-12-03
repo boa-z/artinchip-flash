@@ -34,6 +34,8 @@ mod burn;
 mod diagnostics;
 #[path = "gui/native.rs"]
 mod native;
+#[path = "gui/raw_image.rs"]
+mod raw_image;
 #[path = "gui/storage_tools.rs"]
 mod storage_tools;
 #[path = "gui/theme.rs"]
@@ -141,6 +143,7 @@ struct GuiApp {
     verbose_rx: Receiver<String>,
     native_form: native::NativeForm,
     storage_form: storage_tools::StorageForm,
+    raw_image_form: raw_image::RawImageForm,
     native_result: Option<String>,
     official_pending: Option<(PathBuf, Vec<String>)>,
     update_url: Option<String>,
@@ -186,6 +189,7 @@ impl GuiApp {
         let settings_path = config.app_dir.join("config.ini");
         let image_history = load_image_history(&config.app_dir);
         let transport = TransportKind::from_config(&config.transport);
+        let raw_image_form = raw_image::RawImageForm::from_config(&config);
         Self {
             selected_parts: config.selected_parts.clone(),
             official_args: OfficialArgs {
@@ -229,6 +233,7 @@ impl GuiApp {
             verbose_rx,
             native_form: native::NativeForm::default(),
             storage_form: storage_tools::StorageForm::default(),
+            raw_image_form,
             native_result: None,
             official_pending: None,
             update_url: None,

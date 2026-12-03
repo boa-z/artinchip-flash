@@ -78,6 +78,7 @@ impl GuiApp {
         ));
         self.ui_device_selection(ui);
         self.ui_storage_tools(ui);
+        self.ui_raw_image(ui);
         self.ui_structured(ui);
     }
 

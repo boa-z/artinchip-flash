@@ -28,6 +28,8 @@ fn plan(path: &std::path::Path) -> Result<(), FlashError> {
 
 `FirmwareImage::validate` checks the whole image. `prepare` performs those integrity checks while applying a particular partition selection. An alias must identify exactly one target. `BurnOptions::no_updater` selects stage 1, which is the U-Boot upgrade mode. The default expects stage 0, or ROM/BROM. `FlashError` distinguishes image I/O, malformed images, invalid plans, device operations, device CRC mismatches and cancellation. Match it with a wildcard for future variants. The command-level and transport APIs retain their descriptive `String` errors.
 
+`aic_upg_core::image::raw_image::convert` builds a raw NAND/NOR flash image from a production container and the board config (`image_cfg.json`) it was built from. `RawImageRequest` takes that `config`, the `image` and `output` paths, and an optional expected `media`; the medium, flash size and NAND geometry come from the config. `RawImageReport::to_json` describes the placed components.
+
 ## Select a transport and execute
 
 Enable `usb` to use `AicDevice::scan_selectable_devices` and `AicDevice::open_selector`. Select `DeviceSelector::PhysicalPort` to pin a USB target or `DeviceSelector::Unique` to reject ambiguous discovery. Enable `uart` for `UartDevice::list_ports`, `UartDevice::open_port` and `UartDevice::open_auto`. Use an explicit port when multiple boards are connected. Both features are on by default.

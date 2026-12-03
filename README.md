@@ -32,10 +32,28 @@ artinchip-flash burn firmware.img --plan --json
 
 ![Burn page with a validated synthetic image](docs/screenshots/burn.jpg)
 
+### Raw flash images for emulation
+
+The native `convert` command turns an AIC.FW production image into a flat flash
+dump. Pass the board config the image was built from (`image_cfg.json`); the
+command uses that config's flash size, partition table and NAND geometry. It
+validates every component's partition layout and CRC32, and then writes the raw
+image. NAND images carry a page table in front of the SPL and the erased OOB
+bytes declared by the board config; NOR images are the board's full flash size
+with erased padding. The same conversion is available in the GUI under
+**Tools → Raw flash image conversion**.
+
+```sh
+artinchip-flash convert --config target/d13x/demo88-nor/pack/image_cfg.json production.img flash.raw
+```
+
 ## Rust SDK
 
 Use the `artinchip-flash` package in `crates/artinchip-flash`. Enable USB or UART as needed, or disable default features for offline use. See the [SDK guide](docs/en/sdk.md).
 
 ## License
 
-Project code and assets use the [Apache License 2.0](LICENSE). See [licensing and provenance](docs/en/development.md#licensing-and-provenance) for upstream sources and third-party terms.
+The Rust project and its assets use the [Apache License 2.0](LICENSE).
+The native `convert` command is an independent implementation of the documented
+Luban-Lite image layouts.
+See [licensing and provenance](docs/en/development.md#licensing-and-provenance) for upstream sources and third-party terms.

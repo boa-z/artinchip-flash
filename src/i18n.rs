@@ -174,6 +174,12 @@ pub enum Msg {
     ClearStats,
     SdList,
     SdListNote,
+    RawImageSection,
+    RawImageConfig,
+    RawImageSource,
+    RawImageOutput,
+    RawImageRun,
+    RawImageNote,
 }
 
 pub fn tr(lang: Language, msg: Msg) -> &'static str {
@@ -371,6 +377,12 @@ fn zh_cn(msg: Msg) -> &'static str {
         Msg::ClearStats => "清空统计",
         Msg::SdList => "列出物理磁盘（只读）",
         Msg::SdListNote => "正在枚举物理磁盘（只读，不会写入）…",
+        Msg::RawImageSection => "原始 Flash 镜像转换",
+        Msg::RawImageConfig => "开发板配置",
+        Msg::RawImageSource => "生产镜像",
+        Msg::RawImageOutput => "输出文件",
+        Msg::RawImageRun => "生成原始镜像",
+        Msg::RawImageNote => "把生产镜像转换为可供仿真器或原始编程器使用的 NAND/NOR Flash 镜像。介质类型、Flash 容量、NAND 页大小与 OOB 均取自该镜像所用的 image_cfg.json，输出文件不能已存在。",
     }
 }
 
@@ -525,6 +537,12 @@ fn en(msg: Msg) -> &'static str {
         Msg::ClearStats => "Clear stats",
         Msg::SdList => "List physical disks (read-only)",
         Msg::SdListNote => "Enumerating physical disks (read-only, no writes)…",
+        Msg::RawImageSection => "Raw flash image conversion",
+        Msg::RawImageConfig => "Board config",
+        Msg::RawImageSource => "Production image",
+        Msg::RawImageOutput => "Output file",
+        Msg::RawImageRun => "Build raw image",
+        Msg::RawImageNote => "Converts a production image into a NAND/NOR flash image for emulators or raw programmers. The medium, flash size, NAND page size and OOB come from the image_cfg.json that built it, and the output file must not exist yet.",
     }
 }
 
@@ -549,6 +567,12 @@ mod tests {
                 Msg::ClearStats,
                 Msg::SdList,
                 Msg::SdListNote,
+                Msg::RawImageSection,
+                Msg::RawImageConfig,
+                Msg::RawImageSource,
+                Msg::RawImageOutput,
+                Msg::RawImageRun,
+                Msg::RawImageNote,
                 Msg::Stop,
                 Msg::Rate,
                 Msg::Elapsed,

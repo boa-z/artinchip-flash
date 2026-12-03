@@ -28,6 +28,8 @@ fn plan(path: &std::path::Path) -> Result<(), FlashError> {
 
 `FirmwareImage::validate` 检查整个镜像。`prepare` 在应用指定分区选择的同时执行相同的完整性检查。分区别名必须唯一对应一个目标。`BurnOptions::no_updater` 选择阶段 1，即 U-Boot 升级模式。默认使用阶段 0，即 ROM/BROM。`FlashError` 区分镜像 I/O、镜像格式、无效计划、设备操作、设备 CRC 不匹配和用户取消。匹配枚举时保留通配分支，以兼容未来新增的变体。命令层和传输层 API 继续返回描述性的 `String` 错误。
 
+`aic_upg_core::image::raw_image::convert` 根据生产容器及其所用的板级配置（`image_cfg.json`）生成 NAND/NOR 原始 Flash 镜像。`RawImageRequest` 接受该 `config`、`image` 和 `output` 路径，以及可选的预期 `media`；介质、Flash 容量和 NAND 几何参数均取自该配置。`RawImageReport::to_json` 描述写入的组件。
+
 ## 选择传输方式并执行
 
 启用 `usb` 后可用 `AicDevice::scan_selectable_devices` 和 `AicDevice::open_selector`。使用 `DeviceSelector::PhysicalPort` 锁定 USB 设备，或使用 `DeviceSelector::Unique` 拒绝设备选择不明确的情况。启用 `uart` 后可用 `UartDevice::list_ports`、`UartDevice::open_port` 和 `UartDevice::open_auto`。连接多台开发板时，明确选择串口。两个特性默认均开启。

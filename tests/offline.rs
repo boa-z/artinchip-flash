@@ -259,3 +259,226 @@ fn validates_all_component_crcs_partition_keys_and_storage_media() {
         );
     }
 }
+
+/// Bitwise CRC32 (zlib polynomial), independent of the crates under test.
+fn crc32_update(mut crc: u32, byte: u8) -> u32 {
+    crc ^= byte as u32;
+    for _ in 0..8 {
+        crc = if crc & 1 != 0 {
+            (crc >> 1) ^ 0xEDB8_8320
+        } else {
+            crc >> 1
+        };
+    }
+    crc
+}
+
+/// A minimal SDK tree and container for the `convert` CLI contract.
+struct RawImageTree {
+    root: PathBuf,
+}
+
+impl RawImageTree {
+    /// Build a NOR board config and a matching production container.
+    ///
+    /// The container uses the SDK packer's layout: an `image.info` META first,
+    /// target METAs with a 32-byte partition field, then the payload area.
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "aic-raw-image-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let pack = root
+            .join("sdk")
+            .join("target")
+            .join("d13x")
+            .join("demo88-nor")
+            .join("pack");
+        fs::create_dir_all(&pack).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(
+            pack.join("image_cfg.json"),
+            r#"{
+    "spi-nor": {
+        "size": "16m",
+        "partitions": {
+            "spl": { "size": "512k" },
+            "os":  { "size": "-" },
+        },
+    },
+    "image": {
+        "info": {
+            "platform": "d13x",
+            "product": "demo88-nor",
+            "version": "1.0.0",
+            "media": { "type": "spi-nor", "device_id": 0 },
+        },
+        "target": {
+            "spl": { "file": "bootloader.aic", "attr": ["mtd", "required"], "part": ["spl"] },
+        },
+    },
+}
+"#,
+        )
+        .unwrap();
+
+        let spl: Vec<u8> = (0..3000u32).map(|index| (index % 251) as u8).collect();
+        let meta_size = 2 * 512u32;
+        let data_start = 2048 + meta_size;
+        let mut image = vec![0u8; 2048];
+        image[..6].copy_from_slice(b"AIC.FW");
+        image[8..12].copy_from_slice(b"d13x");
+        image[72..82].copy_from_slice(b"demo88-nor");
+        image[136..141].copy_from_slice(b"1.0.0");
+        image[200..207].copy_from_slice(b"spi-nor");
+        for (position, value) in [
+            (332, 2048u32),
+            (336, meta_size),
+            (340, data_start),
+            (344, 3000),
+        ] {
+            image[position..position + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut info = [0u8; 280];
+        info[..4].copy_from_slice(b"META");
+        info[8..18].copy_from_slice(b"image.info");
+        info[112..115].copy_from_slice(b"ram");
+        info[140..144].copy_from_slice(&2048u32.to_le_bytes());
+        info[216..224].copy_from_slice(b"info.bin");
+        let mut spl_meta = [0u8; 280];
+        spl_meta[..4].copy_from_slice(b"META");
+        spl_meta[8..24].copy_from_slice(b"image.target.spl");
+        spl_meta[72..75].copy_from_slice(b"spl");
+        // (the 32-byte partition field starts at 72)
+        spl_meta[104..108].copy_from_slice(&0u32.to_le_bytes());
+        spl_meta[108..112].copy_from_slice(&(512u32 * 1024).to_le_bytes());
+        spl_meta[112..119].copy_from_slice(b"spi-nor");
+        spl_meta[136..140].copy_from_slice(&data_start.to_le_bytes());
+        spl_meta[140..144].copy_from_slice(&3000u32.to_le_bytes());
+        let mut crc = !0u32;
+        for &byte in &spl {
+            crc = crc32_update(crc, byte);
+        }
+        spl_meta[144..148].copy_from_slice(&(!crc).to_le_bytes());
+        spl_meta[216..230].copy_from_slice(b"bootloader.aic");
+        image.extend_from_slice(&info);
+        image.resize(2048 + 512, 0);
+        image.extend_from_slice(&spl_meta);
+        image.resize(data_start as usize, 0);
+        image.extend_from_slice(&spl);
+        fs::write(root.join("production.img"), image).unwrap();
+        Self { root }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.root
+            .join("sdk")
+            .join("target")
+            .join("d13x")
+            .join("demo88-nor")
+            .join("pack")
+            .join("image_cfg.json")
+    }
+
+    fn image(&self) -> PathBuf {
+        self.root.join("production.img")
+    }
+
+    fn output(&self) -> PathBuf {
+        self.root.join("out/nor.raw")
+    }
+}
+
+impl Drop for RawImageTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn raw_image_builds_a_raw_image_and_refuses_to_overwrite() {
+    let tree = RawImageTree::new();
+    let output = cli()
+        .arg("convert")
+        .arg(tree.image())
+        .arg(tree.output())
+        .arg("--config")
+        .arg(tree.config())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json_stdout(&output);
+    assert_eq!(report["kind"], "raw_image");
+    assert_eq!(report["media"], "nor");
+    assert_eq!(report["flash_bytes"], 16 * 1024 * 1024);
+    assert_eq!(report["page_size"], Value::Null);
+    assert_eq!(report["page_table_entries"], Value::Null);
+    assert_eq!(report["board_config"], tree.config().display().to_string());
+    assert_eq!(report["components"].as_array().unwrap().len(), 1);
+    assert_eq!(report["components"][0]["flash_offset"], 0);
+    assert_eq!(fs::metadata(tree.output()).unwrap().len(), 16 * 1024 * 1024);
+
+    let again = cli()
+        .arg("convert")
+        .arg(tree.image())
+        .arg(tree.output())
+        .arg("--config")
+        .arg(tree.config())
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("output already exists"));
+}
+
+#[test]
+fn convert_requires_a_board_config() {
+    let tree = RawImageTree::new();
+    let output = cli()
+        .arg("convert")
+        .arg(tree.image())
+        .arg(tree.output())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!tree.output().exists());
+}
+
+#[test]
+fn convert_rejects_a_missing_board_config() {
+    let tree = RawImageTree::new();
+    let output = cli()
+        .arg("convert")
+        .arg(tree.image())
+        .arg(tree.output())
+        .arg("--config")
+        .arg(tree.root.join("missing.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("board config not found"));
+    assert!(!tree.output().exists());
+}
+
+#[test]
+fn raw_image_rejects_a_container_for_the_other_medium() {
+    let tree = RawImageTree::new();
+    let output = cli()
+        .arg("convert")
+        .arg(tree.image())
+        .arg(tree.output())
+        .arg("--config")
+        .arg(tree.config())
+        .args(["--media", "nand"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not NAND"));
+    assert!(!tree.output().exists());
+}

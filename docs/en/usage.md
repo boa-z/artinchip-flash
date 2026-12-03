@@ -69,6 +69,26 @@ Use `--baud` to set the initial baud rate (115200 by default) and `--speed` to n
 
 **Debug** provides native memory and bootloader operations. **Tools** provides diagnostics, offline plans, storage inspection and erase previews. See the [command and compatibility reference](reference.md) for entry points and limitations.
 
+## Raw flash images
+
+For emulation or a raw NAND/NOR programmer, `convert` turns a production image
+into a flat flash dump. Pass the board config the image was built from
+(`--config`); `convert` uses that config's flash size, partition table and NAND
+geometry. It checks the container identity, every component's partition range
+and CRC32, and refuses to overwrite an existing output.
+
+```sh
+artinchip-flash convert --config target/d13x/demo88-nor/pack/image_cfg.json production.img flash.raw
+artinchip-flash convert --config target/d13x/demo88-nor/pack/image_cfg.json production.img flash.raw --json
+```
+
+The production image must come from the same board config. Output size is the
+board's declared flash size; NAND output interleaves the config's erased OOB
+bytes after every page (default: page size / 32, normally 64 bytes for 2 KiB
+pages). `--media` is optional and only cross-checks the medium detected from the
+image header. The GUI exposes the same conversion in
+**Tools → Raw flash image conversion**.
+
 ## Settings and updates
 
 **Settings** controls language, theme, updates and statistics. `config.ini`, `img_history.txt` and `burn_stats.json` are stored under `%APPDATA%\artinchip-flash` on Windows, `~/Library/Application Support/artinchip-flash` on macOS, or `$XDG_CONFIG_HOME/artinchip-flash` (`~/.config/artinchip-flash` by default) on Linux. An existing `AiBurn.ini` can be imported for compatibility.

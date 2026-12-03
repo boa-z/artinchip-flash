@@ -23,6 +23,7 @@
 | `serial-list` | 烧录或调试 → UART 选择框，或工具 → 列出串口 |
 | `burn` | 烧录 → 开始烧录，或工具 → 离线烧录计划 |
 | `info` | 烧录 → 固件详情，或设备详情 → 设备信息 |
+| `convert` | 工具 → 原始 Flash 镜像转换 |
 | `uart-monitor` | 烧录 → UART → 串口监视器 |
 | `env-check` | 工具 → 环境检查 |
 | `install-usb-access` | 工具 → 驱动 |
@@ -50,6 +51,7 @@ Windows x86-64、Linux x86-64 和 macOS arm64 共用命令、参数默认值、J
 | USB 发现（`scan`、`usb-list`） | 单个包含 `devices` 的对象 | 空扫描成功。`scan --require-device` 在结果为空时返回 `3`。无法获得的 USB 状态字段可以为 `null`。 |
 | 串口发现（`serial-list`） | 单个包含 `ports` 的对象 | 端口名称遵循系统约定。 |
 | 镜像和设备信息（`info`） | 单个对象，镜像以 `kind: "image"` 和 `components` 标识，设备以 `kind: "device"`、`transport`、`lines` 和可空的 `storage_media` 标识 | 指定镜像时离线查询。设备查询使用通用 USB/UART 选项。 |
+| `convert` | 单个对象，包含 `kind: "raw_image"`、板级配置、介质、Flash 与输出字节数、NAND 页大小/OOB、页表项数以及写入的组件 | 离线只读读取板级配置和镜像；创建输出文件，已存在的路径会被拒绝。 |
 | `env-check` | 单个对象，包含构建信息、配置与访问检查、`image` | 分项报告。可空字段表示该项无法检查或已跳过。镜像检查提供 `ok` 和错误详情。 |
 | `burn --plan` | 单个对象，包含 `mode`、`mode_name`、`total_bytes` 和 `components` | 离线、只读。 |
 | `burn` | NDJSON，每行一个事件 | 使用通用 USB/UART 选项。Ctrl+C 在下一个安全点请求取消。 |

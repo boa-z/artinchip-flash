@@ -69,6 +69,17 @@ artinchip-flash uart-monitor /dev/ttyUSB0
 
 「调试」页提供原生内存和 Bootloader 操作。「工具」页提供诊断、离线计划、存储查询和擦除预览。入口和限制见[命令与兼容性参考](reference.md)。
 
+## 原始 Flash 镜像
+
+仿真或原始 NAND/NOR 编程时，`convert` 可将生产镜像转换为平面 Flash 数据。用 `--config` 指定该镜像所用的板级配置（`image_cfg.json`），工具采用其中的 Flash 容量、分区表和 NAND 几何参数。随后校验容器标识、每个组件的分区范围和 CRC32，并拒绝覆盖已存在的输出文件。
+
+```sh
+artinchip-flash convert --config target/d13x/demo88-nor/pack/image_cfg.json production.img flash.raw
+artinchip-flash convert --config target/d13x/demo88-nor/pack/image_cfg.json production.img flash.raw --json
+```
+
+生产镜像必须由同一板级配置生成。输出大小即该配置声明的 Flash 容量；NAND 输出在每一页后交织配置声明的擦除态 OOB 字节（默认页大小/32，2 KiB 页通常为 64 字节）。`--media` 可省略，仅用于交叉校验从镜像头检测到的介质。GUI 在「工具 → 原始 Flash 镜像转换」中提供同一转换。
+
 ## 设置与更新
 
 在「设置」中管理语言、主题、更新和统计。`config.ini`、`img_history.txt` 和 `burn_stats.json` 保存在用户配置目录。Windows 使用 `%APPDATA%\artinchip-flash`，macOS 使用 `~/Library/Application Support/artinchip-flash`，Linux 使用 `$XDG_CONFIG_HOME/artinchip-flash`（默认 `~/.config/artinchip-flash`）。可导入已有的 `AiBurn.ini`。

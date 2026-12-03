@@ -23,6 +23,7 @@ Use `artinchip-flash <command> --help` for arguments and options. The GUI calls 
 | `serial-list` | Burn/Debug → UART picker, or Tools → List serial ports |
 | `burn` | Burn → Start burn, or Tools → Offline burn plan |
 | `info` | Burn → Firmware details, or Device details → Device info |
+| `convert` | Tools → Raw flash image conversion |
 | `uart-monitor` | Burn → UART → UART monitor |
 | `env-check` | Tools → Environment check |
 | `install-usb-access` | Tools → Driver |
@@ -50,6 +51,7 @@ Windows x86-64, Linux x86-64 and macOS arm64 share the commands, option defaults
 | USB discovery (`scan`, `usb-list`) | One object with `devices` | Empty scans succeed. `scan --require-device` exits `3` when empty. USB status fields can be `null` when unavailable. |
 | UART discovery (`serial-list`) | One object with `ports` | Port names use OS conventions. |
 | Image and device info (`info`) | One object with `kind: "image"` and `components`, or `kind: "device"` with `transport`, `lines` and optional `storage_media` | An image argument is offline. Device queries use the shared USB/UART options. |
+| `convert` | One object with `kind: "raw_image"`, the board config, the medium, flash and output sizes, page size/OOB for NAND, the page-table entry count and the placed components | Offline and read-only on the board config and image; creates the output file and refuses to overwrite an existing path. |
 | `env-check` | One object with build fields, configuration and access checks, and `image` | Reports each check separately. A nullable field means the check was unavailable or skipped. An optional image reports its own `ok` and error. |
 | `burn --plan` | One plan object with `mode`, `mode_name`, `total_bytes` and `components` | Offline and read-only. |
 | `burn` | NDJSON, one event per line | Uses the shared USB/UART options. Ctrl+C requests cancellation at the next safe point. |
