@@ -129,6 +129,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          # Runner connections to release mirrors occasionally drop mid-download;
+          # retry before failing the build.
+          function Get-Remote([string]$uri, [string]$outFile) {
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+              try {
+                Invoke-WebRequest $uri -OutFile $outFile
+                return
+              } catch {
+                if ($attempt -eq 4) { throw }
+                Write-Warning "Download failed (attempt $attempt): $($_.Exception.Message)"
+                Start-Sleep -Seconds (2 * $attempt)
+              }
+            }
+          }
           $system = "windows-$($env:RUNNER_ARCH.ToLower())"
           $archive = "artinchip-flash-$system.zip"
           $version = $env:ARTINCHIP_FLASH_VERSION
@@ -153,7 +167,7 @@ jobs:
           New-Item -ItemType Directory -Force libusb-sources | Out-Null
           Copy-Item $port libusb-sources/vcpkg-port -Recurse
           $source = "libusb-sources/libusb-$libusbVersion.tar.gz"
-          Invoke-WebRequest "https://github.com/libusb/libusb/archive/v$libusbVersion.tar.gz" -OutFile $source
+          Get-Remote "https://github.com/libusb/libusb/archive/v$libusbVersion.tar.gz" $source
           $checksum = (Select-String -Path "$port/portfile.cmake" -Pattern 'SHA512\s+([a-fA-F0-9]{128})').Matches.Groups[1].Value
           if ((Get-FileHash -Algorithm SHA512 $source).Hash -ne $checksum) { throw 'libusb source checksum mismatch' }
           Copy-Item "$installed/share/libusb/copyright" libusb-sources/COPYING
@@ -314,7 +328,7 @@ jobs:
             if ("$($setupVersion.FileMajorPart).$($setupVersion.FileMinorPart).$($setupVersion.FileBuildPart)" -ne $version) {
               throw 'Unexpected setup EXE file version'
             }
-            Invoke-WebRequest 'https://constexpr.org/innoextract/files/innoextract-1.9-windows.zip' -OutFile innoextract.zip
+            Get-Remote 'https://constexpr.org/innoextract/files/innoextract-1.9-windows.zip' innoextract.zip
             Expand-Archive innoextract.zip -DestinationPath innoextract-bin
             $inno = (Get-ChildItem innoextract-bin -Recurse -Filter innoextract.exe | Select-Object -First 1).FullName
             & $inno --extract --output-dir verified-inno $setup
